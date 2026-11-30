@@ -1,0 +1,8 @@
+scrapy
+psycopg[binary]
+alembic
+sqlalchemy
+geoalchemy2
+python-dotenv
+pandas
+openpyxl

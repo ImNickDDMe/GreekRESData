@@ -1,0 +1,194 @@
+from sqlalchemy.dialects.postgresql import REAL
+from sqlalchemy.dialects.postgresql.base import ischema_names
+from sqlalchemy.orm import declarative_base, relationship
+from sqlalchemy import (
+    Boolean,
+    Column,
+    Computed,
+    ForeignKey,
+    Integer,
+    Float,
+    Date,
+    DateTime,
+    String,
+    Index,
+    func,
+)
+from sqlalchemy.types import UserDefinedType
+from geoalchemy2 import Geometry
+
+Base = declarative_base()
+
+_H3_RES7_EXPR = (
+    "public.h3_lat_lng_to_cell("
+    "point(ST_X(ST_Centroid(ST_MakeValid(geom))), ST_Y(ST_Centroid(ST_MakeValid(geom)))), "
+    "7)"
+)
+_H3_CENTROID_EXPR = (
+    "ST_SetSRID(ST_MakePoint("
+    f"(public.h3_cell_to_lat_lng({_H3_RES7_EXPR}))[0], "
+    f"(public.h3_cell_to_lat_lng({_H3_RES7_EXPR}))[1]"
+    "), 4326)"
+)
+
+
+class H3Index(UserDefinedType):
+    """PostgreSQL ``h3index`` type provided by the ``h3`` extension."""
+
+    cache_ok = True
+
+    def get_col_spec(self, **kw):
+        return "h3index"
+
+
+ischema_names["h3index"] = H3Index
+
+class PVPlant(Base):
+    """
+    The main model representing the pv_plants table,
+    and its available database operations.
+
+    Source: RAE GeoServer WFS layer ``rae_status:V_SDI_R_PHOTOVOLTAICS_ALL``.
+    """
+
+    __tablename__ = 'pv_plants'
+
+    # Identifiers
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    rae_id = Column(Integer, nullable=False, unique=True, comment="RAE feature id (id1)")
+    application_no = Column(String, nullable=False, unique=True, comment="RAE application/file number (aa), e.g. Γ-05252")
+
+    # Operator
+    company = Column(String, comment="Company behind the plant (company)")
+
+    # Status
+    status_code = Column(String, comment="Licensing status code (katastash_code), e.g. 1.3")
+    status_description = Column(String, comment="Licensing status description (katastash_descr)")
+    license_reference = Column(String, comment="License number / RAE decision reference (a_m)")
+    substation = Column(String, comment="Connected HV/MV substation from DEDDIE (Υποσταθμός ΥΤ / ΜΤ)")
+
+    # Power
+    power_mw = Column(Float, comment="Installed/licensed capacity in MW (power_mw)")
+
+    # Location (Kallikratis administrative divisions)
+    region = Column(String, comment="Region (kal_perifereia)")
+    regional_unit = Column(String, comment="Regional unit (kal_perif_enothta)")
+    municipality = Column(String, comment="Municipality (kal_dhmos)")
+    municipal_unit = Column(String, comment="Municipal unit (kal_dhm_enothta)")
+    locality = Column(String, comment="Site/locality name (thesh)")
+
+    # Spatial (WGS84)
+    geom = Column(
+        Geometry(geometry_type="MULTIPOLYGON", srid=4326, spatial_index=True),
+        comment="Plant footprint"
+    )
+    location = Column(
+        Geometry(geometry_type="POINT", srid=4326, spatial_index=True),
+        # ST_MakeValid guards against invalid/collapsed footprints: RAE serves
+        # coordinates rounded to 3 decimals (~100 m), which distorts small plants.
+        Computed("ST_PointOnSurface(ST_MakeValid(geom))", persisted=True),
+        comment="Representative point guaranteed to lie within the footprint"
+    )
+    h3_res7 = Column(
+        H3Index(),
+        Computed(_H3_RES7_EXPR, persisted=True),
+        comment="H3 resolution 7 cell index of the plant centroid",
+    )
+    h3_centroid = Column(
+        Geometry(geometry_type="POINT", srid=4326, spatial_index=True),
+        Computed(_H3_CENTROID_EXPR, persisted=True),
+        comment="Centroid of the H3 resolution 7 cell (WGS84)",
+    )
+
+    # Key dates
+    application_date = Column(Date, comment="Application date (imerominia)")
+    license_issue_date = Column(Date, comment="License issue date (imerominia_ekdosis_adeias)")
+
+    # Bookkeeping
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    __table_args__ = (
+        Index("ix_pv_plants_status_code", "status_code"),
+        Index("ix_pv_plants_region", "region"),
+        Index("ix_pv_plants_h3_res7", "h3_res7"),
+        Index("ix_pv_plants_substation", "substation"),
+    )
+
+    pvgis_cell = relationship("PVGISCell", back_populates="plant", uselist=False, passive_deletes=True)
+    pvgis_hourly = relationship("PVGISHourly", back_populates="plant", passive_deletes=True)
+
+
+class PVGISCell(Base):
+    """
+    Weak entity storing PVGIS ``seriescalc`` metadata per PV plant.
+
+    Identified by ``plant_id`` (FK to ``pv_plants.id``) and records the H3
+    resolution-7 cell, optimal tilt/azimuth, elevation, radiation/meteo
+    database, and fetched year coverage so spider runs can resume cleanly.
+    """
+
+    __tablename__ = "pvgis_cells"
+
+    plant_id = Column(
+        Integer,
+        ForeignKey("pv_plants.id", ondelete="CASCADE"),
+        primary_key=True,
+        comment="Identifying FK to pv_plants.id",
+    )
+    h3_res7 = Column(H3Index(), nullable=False, comment="H3 resolution 7 cell index")
+    latitude = Column(Float, nullable=False, comment="Cell centroid latitude (WGS84)")
+    longitude = Column(Float, nullable=False, comment="Cell centroid longitude (WGS84)")
+    elevation_m = Column(Float, comment="Ground elevation reported by PVGIS in meters")
+    radiation_db = Column(String, comment="Solar radiation database (e.g. PVGIS-SARAH2)")
+    meteo_db = Column(String, comment="Meteorological database (e.g. ERA5)")
+    slope_deg = Column(Float, comment="PV module inclination/tilt angle in degrees")
+    azimuth_deg = Column(Float, comment="PV module azimuth angle in degrees (0=S, -90=E, 90=W)")
+    pv_tech = Column(String, comment="PV module technology (e.g. c-Si)")
+    peak_power_kw = Column(Float, comment="Nominal peak power in kW used in calculation")
+    system_loss_pct = Column(Float, comment="PV system loss percentage used in calculation")
+    year_min = Column(Integer, comment="Earliest year available in pvgis_hourly for this plant")
+    year_max = Column(Integer, comment="Latest year available in pvgis_hourly for this plant")
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    plant = relationship("PVPlant", back_populates="pvgis_cell")
+
+    __table_args__ = (
+        Index("ix_pvgis_cells_h3_res7", "h3_res7"),
+    )
+
+
+class PVGISHourly(Base):
+    """
+    Weak entity storing hourly PVGIS ``seriescalc`` time-series as a TimescaleDB
+    hypertable.
+
+    Keyed by ``(plant_id, ts)`` with ``plant_id`` referencing ``pv_plants.id``
+    and partitioned on ``ts``. Values correspond to normalized PV power
+    (W per ``peak_power_kw``) and plane-of-array irradiance/weather.
+    """
+
+    __tablename__ = "pvgis_hourly"
+
+    plant_id = Column(
+        Integer,
+        ForeignKey("pv_plants.id", ondelete="CASCADE"),
+        primary_key=True,
+        comment="Identifying FK to pv_plants.id",
+    )
+    ts = Column(DateTime(timezone=True), primary_key=True, comment="UTC observation timestamp")
+    h3_res7 = Column(H3Index(), nullable=False, comment="H3 resolution 7 cell index")
+    power_w = Column(REAL, comment="PV system output power in W (P)")
+    irradiance_wm2 = Column(REAL, comment="Global irradiance on inclined plane in W/m2 (G(i))")
+    sun_height_deg = Column(REAL, comment="Sun elevation angle in degrees (H_sun)")
+    temp_2m_c = Column(REAL, comment="2-m air temperature in degrees Celsius (T2m)")
+    wind_speed_10m_ms = Column(REAL, comment="10-m wind speed in m/s (WS10m)")
+    is_reconstructed = Column(Boolean, comment="True when radiation values were reconstructed (Int=1)")
+
+    plant = relationship("PVPlant", back_populates="pvgis_hourly")
+
+    __table_args__ = (
+        Index("ix_pvgis_hourly_ts", "ts"),
+    )
