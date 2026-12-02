@@ -7,8 +7,9 @@ import scrapy
 from scrapy.exceptions import CloseSpider
 from sqlalchemy import and_, create_engine, func, select
 
-from GreekRESData.items import PVGISSeriesLoader, to_float, to_pvgis_datetime
+from GreekRESData.items import PVGISSeriesLoader
 from GreekRESData.models import PVGISCell, PVPlant
+from GreekRESData.utils import to_float, to_pvgis_datetime
 
 
 def _as_bool(value, default=False):
@@ -47,6 +48,11 @@ class PVGISPowerSpider(scrapy.Spider):
 
     name = "pvgis_power"
     allowed_domains = ["photovoltaic-geographic-information-system.ec.europa.eu"]
+    custom_settings = {
+        "ITEM_PIPELINES": {
+            "GreekRESData.pipelines.PVGISPostgresPipeline": 310,
+        }
+    }
 
     BASE_URL = "https://photovoltaic-geographic-information-system.ec.europa.eu/api/v6/power/broadband"
 

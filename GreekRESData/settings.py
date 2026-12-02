@@ -66,11 +66,7 @@ DOWNLOAD_DELAY = 1
 
 # Configure item pipelines
 # See https://docs.scrapy.org/en/latest/topics/item-pipeline.html
-ITEM_PIPELINES = {
-    "GreekRESData.pipelines.PVPlantPostgresPipeline": 300,
-    "GreekRESData.pipelines.PVGISPostgresPipeline": 310,
-    "GreekRESData.pipelines.PVPlantSubstationPostgresPipeline": 320,
-}
+#ITEM_PIPELINES = {}
 
 # Database (PostGIS). Read from the environment / .env file.
 # The pipeline disables itself when DATABASE_URL is not set.

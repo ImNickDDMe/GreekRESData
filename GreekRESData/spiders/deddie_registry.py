@@ -5,8 +5,9 @@ import pandas as pd
 import scrapy
 from sqlalchemy import create_engine, select
 
-from GreekRESData.items import PVPlantSubstationLoader, clean_text
+from GreekRESData.items import PVPlantTransformerLoader
 from GreekRESData.models import PVPlant
+from GreekRESData.utils import clean_text
 
 LICENSE_CODE_RE = re.compile(r"ΑΔ-\d+")
 
@@ -24,9 +25,10 @@ class DEDDIERegistrySpider(scrapy.Spider):
     ``https://deddie.gr/el/ypiresies/ape-sithya/``, opens it with pandas
     (dropping the title banner row so the column headers shift into place),
     matches ``PVPlant.license_reference`` values against the
-    ``Άδεια Παραγωγής (ΑΔ ΡΑΕ)`` column, and yields ``PVPlantSubstationItem``
-    records containing the connected HV/MV substation (``Υποσταθμός ΥΤ / ΜΤ``)
-    to update ``pv_plants.substation``.
+    ``Άδεια Παραγωγής (ΑΔ ΡΑΕ)`` column, and yields ``PVPlantTransformerItem``
+    records containing the connected HV/MV transformer
+    (``Μετασχηματιστής ΥΤ / ΜΤ``) and substation (``Υποσταθμός ΥΤ / ΜΤ``)
+    to update ``pv_plants.(substation_id, transformer_id)``.
 
     Spider arguments (``-a key=value``):
         status_code     Optional PVPlant.status_code filter (e.g. 1.3)
@@ -40,10 +42,14 @@ class DEDDIERegistrySpider(scrapy.Spider):
 
     LICENSE_COLUMN = "Άδεια Παραγωγής (ΑΔ ΡΑΕ)"
     SUBSTATION_COLUMN = "Υποσταθμός ΥΤ / ΜΤ"
+    TRANSFORMER_COLUMN = "Μετασχηματιστής ΥΤ / ΜΤ"
     ACTIVATION_DATE_COLUMN = "Ημ/νία Ενεργοποίησης"
     CANCELLATION_DATE_COLUMN = "Ημ/νία Ακύρωσης Αίτησης"
 
     custom_settings = {
+        "ITEM_PIPELINES": {
+            "GreekRESData.pipelines.PVPlantTransformerPostgresPipeline": 320,
+        },
         "USER_AGENT": "GreekRESData/1.0",
         "DOWNLOAD_TIMEOUT": 120,
         "DOWNLOAD_WARNSIZE": 64 * 1024 * 1024,
@@ -96,22 +102,23 @@ class DEDDIERegistrySpider(scrapy.Spider):
         return df
 
     @classmethod
-    def _build_substation_lookup(cls, df: pd.DataFrame) -> dict[str, str | None]:
+    def _build_transformer_lookup(cls, df: pd.DataFrame) -> dict[str, tuple[str | None, str | None]]:
         """
         Filter the DataFrame to the relevant columns and map each production
-        license reference to its connected substation.
+        license reference to its connected ``(substation_name, transformer_name)``.
 
         When multiple rows share the same license reference, prefers rows that:
-          1. have a non-empty substation,
-          2. are not cancelled, and
-          3. have an activation date.
+          1. have a non-empty transformer,
+          2. have a non-empty substation,
+          3. are not cancelled, and
+          4. have an activation date.
         """
-        missing_cols = [col for col in (cls.LICENSE_COLUMN, cls.SUBSTATION_COLUMN) if col not in df.columns]
+        missing_cols = [col for col in (cls.LICENSE_COLUMN, cls.TRANSFORMER_COLUMN) if col not in df.columns]
         if missing_cols:
             raise KeyError(f"Expected column(s) {missing_cols} not found in DEDDIE spreadsheet")
 
-        keep_cols = [cls.LICENSE_COLUMN, cls.SUBSTATION_COLUMN]
-        for optional_col in (cls.CANCELLATION_DATE_COLUMN, cls.ACTIVATION_DATE_COLUMN):
+        keep_cols = [cls.LICENSE_COLUMN, cls.TRANSFORMER_COLUMN]
+        for optional_col in (cls.SUBSTATION_COLUMN, cls.CANCELLATION_DATE_COLUMN, cls.ACTIVATION_DATE_COLUMN):
             if optional_col in df.columns:
                 keep_cols.append(optional_col)
 
@@ -121,8 +128,15 @@ class DEDDIERegistrySpider(scrapy.Spider):
         if filtered.empty:
             return {}
 
-        filtered["_substation"] = filtered[cls.SUBSTATION_COLUMN].map(_clean_cell)
-        filtered["_has_substation"] = filtered["_substation"].notna()
+        filtered["_transformer"] = filtered[cls.TRANSFORMER_COLUMN].map(_clean_cell)
+        filtered["_has_transformer"] = filtered["_transformer"].notna()
+
+        if cls.SUBSTATION_COLUMN in filtered.columns:
+            filtered["_substation"] = filtered[cls.SUBSTATION_COLUMN].map(_clean_cell)
+            filtered["_has_substation"] = filtered["_substation"].notna()
+        else:
+            filtered["_substation"] = None
+            filtered["_has_substation"] = False
 
         if cls.CANCELLATION_DATE_COLUMN in filtered.columns:
             filtered["_not_cancelled"] = filtered[cls.CANCELLATION_DATE_COLUMN].map(
@@ -140,18 +154,21 @@ class DEDDIERegistrySpider(scrapy.Spider):
 
         # Sort so the best record per license appears last, then keep last.
         filtered = filtered.sort_values(
-            by=["_has_substation", "_not_cancelled", "_is_activated"],
-            ascending=[True, True, True],
+            by=["_has_transformer", "_has_substation", "_not_cancelled", "_is_activated"],
+            ascending=[True, True, True, True],
             kind="mergesort",
         )
         deduped = filtered.drop_duplicates(subset=["_license"], keep="last")
         return {
-            lic: (None if pd.isna(sub) else str(sub))
-            for lic, sub in zip(deduped["_license"], deduped["_substation"])
+            lic: (
+                None if pd.isna(sub) else str(sub),
+                None if pd.isna(tf) else str(tf),
+            )
+            for lic, sub, tf in zip(deduped["_license"], deduped["_substation"], deduped["_transformer"])
         }
 
     @staticmethod
-    def _match_license(license_ref: str, lookup: dict[str, str | None]):
+    def _match_license(license_ref: str, lookup: dict[str, tuple[str | None, str | None]]):
         """Match exact license_reference first, falling back to an embedded ΑΔ-<digits> code."""
         if license_ref in lookup:
             return license_ref, lookup[license_ref]
@@ -160,7 +177,7 @@ class DEDDIERegistrySpider(scrapy.Spider):
             code = match.group(0)
             if code in lookup:
                 return code, lookup[code]
-        return None, None
+        return None, (None, None)
 
     async def start(self):
         yield scrapy.Request(url=self.SOURCE_URL, callback=self.parse)
@@ -177,7 +194,7 @@ class DEDDIERegistrySpider(scrapy.Spider):
             return
 
         df = self._load_spreadsheet(response.body)
-        lookup = self._build_substation_lookup(df)
+        lookup = self._build_transformer_lookup(df)
         self.logger.info(
             "Parsed %d rows (%d distinct licenses) from DEDDIE spreadsheet",
             len(df),
@@ -185,26 +202,27 @@ class DEDDIERegistrySpider(scrapy.Spider):
         )
 
         matched_count = 0
-        with_substation_count = 0
+        with_transformer_count = 0
 
         for plant_id, license_ref in plants:
-            matched_license, substation = self._match_license(license_ref, lookup)
+            matched_license, (substation_name, transformer_name) = self._match_license(license_ref, lookup)
             if matched_license is None:
                 continue
 
             matched_count += 1
-            if substation is not None:
-                with_substation_count += 1
+            if transformer_name is not None:
+                with_transformer_count += 1
 
-            loader = PVPlantSubstationLoader()
+            loader = PVPlantTransformerLoader()
             loader.add_value("plant_id", plant_id)
             loader.add_value("license_reference", matched_license)
-            loader.add_value("substation", substation)
+            loader.add_value("substation_name", substation_name)
+            loader.add_value("transformer_name", transformer_name)
             yield loader.load_item()
 
         self.logger.info(
-            "Matched %d of %d PV plants in DEDDIE registry (%d with substation)",
+            "Matched %d of %d PV plants in DEDDIE registry (%d with transformer)",
             matched_count,
             len(plants),
-            with_substation_count,
+            with_transformer_count,
         )

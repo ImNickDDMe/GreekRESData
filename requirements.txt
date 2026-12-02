@@ -3,6 +3,7 @@ psycopg[binary]
 alembic
 sqlalchemy
 geoalchemy2
+shapely
 python-dotenv
 pandas
 openpyxl

@@ -12,6 +12,7 @@ from sqlalchemy import (
     DateTime,
     String,
     Index,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.types import UserDefinedType
@@ -65,7 +66,18 @@ class PVPlant(Base):
     status_code = Column(String, comment="Licensing status code (katastash_code), e.g. 1.3")
     status_description = Column(String, comment="Licensing status description (katastash_descr)")
     license_reference = Column(String, comment="License number / RAE decision reference (a_m)")
-    substation = Column(String, comment="Connected HV/MV substation from DEDDIE (Υποσταθμός ΥΤ / ΜΤ)")
+    substation_id = Column(
+        Integer,
+        ForeignKey("substations.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="Connected HV/MV substation FK (substations.id)",
+    )
+    transformer_id = Column(
+        Integer,
+        ForeignKey("substation_transformers.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="Connected HV/MV transformer FK (substation_transformers.id)",
+    )
 
     # Power
     power_mw = Column(Float, comment="Installed/licensed capacity in MW (power_mw)")
@@ -112,9 +124,12 @@ class PVPlant(Base):
         Index("ix_pv_plants_status_code", "status_code"),
         Index("ix_pv_plants_region", "region"),
         Index("ix_pv_plants_h3_res7", "h3_res7"),
-        Index("ix_pv_plants_substation", "substation"),
+        Index("ix_pv_plants_substation_id", "substation_id"),
+        Index("ix_pv_plants_transformer_id", "transformer_id"),
     )
 
+    substation = relationship("Substation", back_populates="pv_plants")
+    transformer = relationship("SubstationTransformer", back_populates="pv_plants")
     pvgis_cell = relationship("PVGISCell", back_populates="plant", uselist=False, passive_deletes=True)
     pvgis_hourly = relationship("PVGISHourly", back_populates="plant", passive_deletes=True)
 
@@ -191,4 +206,63 @@ class PVGISHourly(Base):
 
     __table_args__ = (
         Index("ix_pvgis_hourly_ts", "ts"),
+    )
+
+class Substation(Base):
+    """
+    Strong entity storing information about substations
+    from the distribution operator's (DEDDIE) web app.
+    """
+
+    __tablename__ = "substations"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String, nullable=False, unique=True, comment="Official name (case sensitive)")
+    geom = Column(
+        Geometry(geometry_type="POINT", srid=4326, spatial_index=True),
+    )
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    transformers = relationship(
+        "SubstationTransformer",
+        back_populates="substation",
+        cascade="all, delete-orphan",
+    )
+    pv_plants = relationship("PVPlant", back_populates="substation")
+
+
+class SubstationTransformer(Base):
+    """
+    Entity storing each transformer's technical specifications for a specific
+    substation.
+
+    Identified by surrogate PK ``id`` with a unique constraint on
+    ``(substation_id, name)``.
+    """
+
+    __tablename__ = "substation_transformers"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    substation_id = Column(
+        Integer,
+        ForeignKey("substations.id", ondelete="CASCADE"),
+        nullable=False,
+        comment="FK to substations.id",
+    )
+    name = Column(String, nullable=False, comment="Official name (case sensitive)")
+    nominal_power = Column(REAL, comment="Nominal power in MVA")
+    thermal_margin = Column(REAL, comment="Thermal margin in MVA")
+    short_circuit_margin = Column(REAL, comment="Short-circuit level margin in MVA")
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    substation = relationship("Substation", back_populates="transformers")
+    pv_plants = relationship("PVPlant", back_populates="transformer")
+
+    __table_args__ = (
+        UniqueConstraint("substation_id", "name", name="uq_substation_transformers_substation_id_name"),
+        Index("ix_substation_transformers_substation_id", "substation_id"),
     )

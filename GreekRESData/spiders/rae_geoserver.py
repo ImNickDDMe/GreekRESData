@@ -7,6 +7,11 @@ from GreekRESData.items import PVPlantLoader
 class RAEGeoServerSpider(scrapy.Spider):
     name = "rae_geoserver"
     allowed_domains = ["geo.rae.gr"]
+    custom_settings = {
+        "ITEM_PIPELINES": {
+            "GreekRESData.pipelines.PVPlantPostgresPipeline": 300,
+        }
+    }
 
     BASE_WFS_URL = "https://geo.rae.gr/geoserver/ows?service=WFS&version=2.0.0"
     TARGET_LAYER = "rae_status:V_SDI_R_PHOTOVOLTAICS_ALL"
