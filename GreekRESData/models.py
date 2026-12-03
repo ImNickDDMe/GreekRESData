@@ -137,6 +137,31 @@ class PVPlant(Base):
     pvgis_hourly = relationship("PVGISHourly", back_populates="plant", passive_deletes=True)
 
 
+class ProtectedZone(Base):
+    __tablename__ = "protected_zones"
+
+    # Identifiers
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    rae_id = Column(Integer, nullable=False, unique=True, comment="RAE feature id (id1)")
+    name = Column(String, nullable=False, comment="Protected zone name")
+    type = Column(String, nullable=False)
+
+    # Location
+    region = Column(String, comment="Region (kal_perifereia)")
+    regional_unit = Column(String, comment="Regional unit (kal_perif_enothta)")
+    municipality = Column(String, comment="Municipality (kal_dhmos)")
+    municipal_unit = Column(String, comment="Municipal unit (kal_dhm_enothta)")
+
+    # Spatial (WGS84)
+    geom = Column(
+        Geometry(geometry_type="MULTIPOLYGON", srid=4326, spatial_index=True),
+        comment="Plant footprint"
+    )
+
+    # Bookkeeping
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
 class PVGISCell(Base):
     """
     Weak entity storing PVGIS ``seriescalc`` metadata per PV plant.

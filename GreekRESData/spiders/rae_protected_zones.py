@@ -1,20 +1,20 @@
 from urllib.parse import urlencode
 import scrapy
 
-from GreekRESData.items import PVPlantLoader
+from GreekRESData.items import ProtectedZoneLoader
 
 
-class RAEGeoServerSpider(scrapy.Spider):
-    name = "rae_geoserver"
+class RAEProtectedZonesSpider(scrapy.Spider):
+    name = "rae_protected_zones"
     allowed_domains = ["geo.rae.gr"]
     custom_settings = {
         "ITEM_PIPELINES": {
-            "GreekRESData.pipelines.PVPlantPostgresPipeline": 300,
+            "GreekRESData.pipelines.ProtectedZonePostgresPipeline": 300,
         }
     }
 
     BASE_WFS_URL = "https://geo.rae.gr/geoserver/ows?service=WFS&version=2.0.0"
-    TARGET_LAYER = "rae_status:V_SDI_R_PHOTOVOLTAICS_ALL"
+    TARGET_LAYER = "rae_status:V_ZONES_APOKLEISMOU_GEO"
     BATCH_SIZE = 100
 
     def _build_wfs_request(self, start_index = 0):
@@ -35,24 +35,17 @@ class RAEGeoServerSpider(scrapy.Spider):
     # Item field -> RAE feature property
     FIELD_MAP = {
         "rae_id": "id1",
-        "application_no": "aa",
-        "company": "company",
-        "status_code": "katastash_code",
-        "status_description": "katastash_descr",
-        "license_reference": "a_m",
-        "power_mw": "power_mw",
+        "name": "onomasia",
+        "type": "xarakthrismos",
         "region": "kal_perifereia",
         "regional_unit": "kal_perif_enothta",
         "municipality": "kal_dhmos",
         "municipal_unit": "kal_dhm_enothta",
-        "locality": "thesh",
-        "application_date": "imerominia",
-        "license_issue_date": "imerominia_ekdosis_adeias",
     }
 
-    def _load_plant(self, feature):
+    def _load_zone(self, feature):
         properties = feature.get("properties") or {}
-        loader = PVPlantLoader()
+        loader = ProtectedZoneLoader()
         for field, source in self.FIELD_MAP.items():
             loader.add_value(field, properties.get(source))
         loader.add_value("geom", feature.get("geometry"))
@@ -66,7 +59,7 @@ class RAEGeoServerSpider(scrapy.Spider):
         features = data.get("features", [])
 
         for feature in features:
-            yield self._load_plant(feature)
+            yield self._load_zone(feature)
 
         number_matched = data.get("numberMatched") or data.get("totalFeatures")
         number_returned = data.get("numberReturned", len(features))

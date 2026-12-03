@@ -68,6 +68,26 @@ class PVPlantLoader(ItemLoader):
     default_output_processor = TakeFirst()
 
 
+class ProtectedZoneItem(scrapy.Item):
+    rae_id = scrapy.Field(input_processor=MapCompose(to_int), output_processor=TakeFirst())
+
+    name = _text_field()
+    type = _text_field()
+
+    region = _text_field()  # kal_perifereia
+    regional_unit = _text_field()  # kal_perif_enothta
+    municipality = _text_field()  # kal_dhmos
+    municipal_unit = _text_field()
+
+    # Geometry as EWKT ("SRID=4326;MULTIPOLYGON(...)")
+    geom = scrapy.Field(input_processor=MapCompose(geojson_to_ewkt), output_processor=TakeFirst())
+
+
+class ProtectedZoneLoader(ItemLoader):
+    default_item_class = ProtectedZoneItem
+    default_output_processor = TakeFirst()
+
+
 class PVGISSeriesItem(scrapy.Item):
     """
     A PVGIS ``seriescalc`` series for one PV plant.

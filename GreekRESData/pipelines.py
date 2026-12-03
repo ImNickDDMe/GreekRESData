@@ -14,6 +14,7 @@ from sqlalchemy.dialects.postgresql import insert
 from GreekRESData.items import (
     PVGISSeriesItem,
     PVPlantItem,
+    ProtectedZoneItem,
     PVPlantTransformerItem,
     SubstationItem,
     SubstationTransformerItem,
@@ -22,6 +23,7 @@ from GreekRESData.models import (
     PVGISCell,
     PVGISHourly,
     PVPlant,
+    ProtectedZone,
     Substation,
     SubstationTransformer,
     TransformerStatus,
@@ -132,6 +134,99 @@ class PVPlantPostgresPipeline:
 
         if self.stats is not None:
             self.stats.inc_value("pv_plants/upserted", len(rows))
+
+
+class ProtectedZonePostgresPipeline:
+    """
+    Upserts ProtectedZoneItem objects into the protected_zones table (PostGIS), in batches.
+
+    Conflicts are resolved on ``rae_id``: existing rows are updated with the
+    latest values and their ``updated_at`` is refreshed. ``created_at``
+    column is left to the database.
+
+    Settings:
+        DATABASE_URL        SQLAlchemy URL, e.g. postgresql+psycopg://user:pass@host:5432/db
+        PV_DB_BATCH_SIZE    Rows per INSERT ... ON CONFLICT statement (default 500)
+    """
+
+    REQUIRED_FIELDS = ("rae_id", "name", "type")
+    # Columns written by the pipeline (everything except DB-managed ones).
+    WRITE_COLUMNS = tuple(
+        c.name
+        for c in ProtectedZone.__table__.columns
+        if c.name not in {"id", "created_at", "updated_at"} and c.computed is None
+    )
+
+    def __init__(self, database_url, batch_size=500, stats=None):
+        self.database_url = database_url
+        self.batch_size = batch_size
+        self.stats = stats
+        self.engine = None
+        self._buffer = {}
+
+    @classmethod
+    def from_crawler(cls, crawler):
+        database_url = crawler.settings.get("DATABASE_URL")
+        if not database_url:
+            raise NotConfigured("DATABASE_URL is not set")
+        return cls(
+            database_url=database_url,
+            batch_size=crawler.settings.getint("PV_DB_BATCH_SIZE", 500),
+            stats=crawler.stats,
+        )
+
+    def open_spider(self):
+        self.engine = create_engine(self.database_url, pool_pre_ping=True)
+
+    def close_spider(self):
+        try:
+            self._flush()
+        finally:
+            if self.engine is not None:
+                self.engine.dispose()
+
+    def process_item(self, item):
+        if not isinstance(item, ProtectedZoneItem):
+            return item
+
+        adapter = ItemAdapter(item)
+        missing = [f for f in self.REQUIRED_FIELDS if adapter.get(f) is None]
+        if missing:
+            raise DropItem(f"Missing required field(s) {missing}: {adapter.asdict()!r}")
+
+        row = {column: adapter.get(column) for column in self.WRITE_COLUMNS}
+        if row["geom"] is not None:
+            row["geom"] = WKTElement(row["geom"], extended=True)
+
+        # Keyed on rae_id so a duplicate within one batch doesn't break ON CONFLICT.
+        self._buffer[row["rae_id"]] = row
+        if len(self._buffer) >= self.batch_size:
+            self._flush()
+        return item
+
+    def _flush(self):
+        if not self._buffer or self.engine is None:
+            return
+        rows = list(self._buffer.values())
+        self._buffer.clear()
+
+        stmt = insert(ProtectedZone).values(rows)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[ProtectedZone.rae_id],
+            set_={
+                **{
+                    c: stmt.excluded[c]
+                    for c in self.WRITE_COLUMNS
+                    if c != "rae_id"
+                },
+                "updated_at": func.now(),
+            },
+        )
+        with self.engine.begin() as connection:
+            connection.execute(stmt)
+
+        if self.stats is not None:
+            self.stats.inc_value("protected_zones/upserted", len(rows))
 
 
 class PVGISPostgresPipeline:
