@@ -5,12 +5,12 @@ Scrapy + PostgreSQL (PostGIS, H3, TimescaleDB) data pipeline for collecting Gree
 ## Features
 
 - **RAE GeoServer WFS Scraper (`rae_geoserver`)**: Paginates through RAE's `rae_status:V_SDI_R_PHOTOVOLTAICS_ALL` WFS 2.0.0 layer, cleans/normalizes fields and GeoJSON geometries into `MULTIPOLYGON` EWKT, and upserts in batches into PostGIS (preserving existing `substation_id` and `transformer_id` links via `COALESCE`).
-- **DEDDIE Substations & Transformers Scraper (`deddie_substations`)**: Fetches HV/MV substation locations and per-transformer technical margins (nominal power, thermal margin, short-circuit margin in MVA) from DEDDIE's WebAPE margins API, groups records by substation so each unique `SubstationItem` is yielded before its `SubstationTransformerItem`s, and upserts them via two dedicated pipelines (`SubstationPostgresPipeline` and `SubstationTransformerPostgresPipeline`).
+- **DEDDIE Substations & Transformers Scraper (`deddie_substations`)**: Fetches HV/MV substation locations, per-transformer technical margins (nominal power, thermal margin, short-circuit margin in MVA), and margin status (`RED` / `ORANGE` / `GREEN`) from DEDDIE's WebAPE margins API, groups records by substation so each unique `SubstationItem` is yielded before its `SubstationTransformerItem`s, and upserts them via two dedicated pipelines (`SubstationPostgresPipeline` and `SubstationTransformerPostgresPipeline`).
 - **DEDDIE Connection Registry Scraper (`deddie_registry`)**: Downloads DEDDIE's RES/CHP connection registry spreadsheet from `https://deddie.gr/el/ypiresies/ape-sithya/`, parses it with `pandas` (`openpyxl`) after dropping the title banner row, matches `PVPlant.license_reference` against `Άδεια Παραγωγής (ΑΔ ΡΑΕ)` (preferring rows with transformer/substation info that are non-cancelled and activated), and resolves `Υποσταθμός ΥΤ / ΜΤ` and `Μετασχηματιστής ΥΤ / ΜΤ` against `substations` and `substation_transformers` using Greek-aware normalization (diacritics, case, Latin/Greek homoglyphs, `Μ/Σ` variants) and unit-guarded fuzzy fallback to update `pv_plants.substation_id` and `pv_plants.transformer_id`.
 - **Automatic Spatial & H3 Indexing (`pv_plants`)**: Stored generated columns automatically compute each plant's representative point (`location`), **H3 resolution-7** cell (`h3_res7`), and that cell's centroid (`h3_centroid`) on every insert/update — no materialized views or refreshes needed.
 - **PVGIS 6 Hourly Time-Series Scraper (`pvgis_power`)**: Queries `https://photovoltaic-geographic-information-system.ec.europa.eu/api/v6/power/broadband` (2014–2025 coverage, global land + 25 km offshore) for every distinct H3 resolution-7 cell centroid in `pv_plants` (grouping plants per cell to avoid redundant API calls), with resumable crawls (`skip_existing`), status filtering, optimal orientation & tilt, single-slot AutoThrottle, exponential `Retry-After` backoff on `429`s, and clean exit after 3 retries (`rate_limited_429`).
 - **TimescaleDB Ingestion**: Persists weak-entity plant metadata in `pvgis_cells` and batch-upserts hourly time-series into the `pvgis_hourly` TimescaleDB hypertable via SQLAlchemy ORM models (`PVGISCell` / `PVGISHourly`) in a single transaction per plant.
-- **Reproducible Database Stack & Migrations**: Custom `database.Dockerfile` built on `postgres:17` + `pglayers` (PostGIS, `h3-pg`, TimescaleDB) and Alembic migrations (`0001`–`0007`) with GeoAlchemy2 and custom `H3Index` reflection.
+- **Reproducible Database Stack & Migrations**: Custom `database.Dockerfile` built on `postgres:17` + `pglayers` (PostGIS, `h3-pg`, TimescaleDB) and Alembic migrations (`0001`–`0008`) with GeoAlchemy2 and custom `H3Index` reflection.
 
 ---
 
@@ -25,19 +25,12 @@ GreekRESData/
 ├── alembic/
 │   ├── env.py                         # GeoAlchemy2-aware Alembic environment
 │   └── versions/
-│       ├── 0001_create_pv_plants.py
-│       ├── 0002_add_pv_plants_h3_columns.py
-│       ├── 0003_enable_timescaledb.py
-│       ├── 0004_create_pvgis_hourly.py
-│       ├── 0005_add_pv_plants_substation.py
-│       ├── 0006_create_substations.py
-│       └── 0007_pv_plants_transformer_fk.py
 └── GreekRESData/
     ├── items.py                       # PVPlant, PVPlantTransformer, Substation, SubstationTransformer & PVGISSeries items/loaders
-    ├── models.py                      # SQLAlchemy models (PVPlant, Substation, SubstationTransformer, PVGISCell, PVGISHourly)
+    ├── models.py                      # SQLAlchemy models (PVPlant, Substation, SubstationTransformer, TransformerStatus, PVGISCell, PVGISHourly)
     ├── pipelines.py                   # PostgreSQL/PostGIS/TimescaleDB item pipelines
     ├── settings.py                    # Scrapy & database settings
-    ├── utils.py                       # Parsing, EWKT geometry & Greek name matching helpers
+    ├── utils.py                       # Parsing, Shapely EWKT geometry & Greek name matching helpers
     └── spiders/
         ├── rae_geoserver.py           # RAE WFS PV plants spider
         ├── deddie_substations.py      # DEDDIE WebAPE substations & transformer margins spider
@@ -88,6 +81,7 @@ Per-transformer technical capacity and hosting margins belonging to a substation
 | `nominal_power` | `real` | Nominal power in MVA (`ISXY_TOT`) |
 | `thermal_margin` | `real` | Thermal margin in MVA (`TTHP`) |
 | `short_circuit_margin` | `real` | Short-circuit level margin in MVA (`TPBK`) |
+| `status` | `transformer_status` enum | Margin status indicator from DEDDIE: `RED`, `ORANGE`, or `GREEN` (`MARGIN_ICON`) |
 | `created_at`, `updated_at` | `timestamptz` | Record timestamps |
 
 ### `pvgis_cells` (`PVGISCell`)
