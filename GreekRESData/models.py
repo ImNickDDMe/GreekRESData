@@ -1,3 +1,5 @@
+import enum
+
 from sqlalchemy.dialects.postgresql import REAL
 from sqlalchemy.dialects.postgresql.base import ischema_names
 from sqlalchemy.orm import declarative_base, relationship
@@ -5,6 +7,7 @@ from sqlalchemy import (
     Boolean,
     Column,
     Computed,
+    Enum,
     ForeignKey,
     Integer,
     Float,
@@ -233,6 +236,14 @@ class Substation(Base):
     pv_plants = relationship("PVPlant", back_populates="substation")
 
 
+class TransformerStatus(str, enum.Enum):
+    """Margin status indicator for a DEDDIE substation transformer."""
+
+    RED = "RED"
+    ORANGE = "ORANGE"
+    GREEN = "GREEN"
+
+
 class SubstationTransformer(Base):
     """
     Entity storing each transformer's technical specifications for a specific
@@ -255,6 +266,11 @@ class SubstationTransformer(Base):
     nominal_power = Column(REAL, comment="Nominal power in MVA")
     thermal_margin = Column(REAL, comment="Thermal margin in MVA")
     short_circuit_margin = Column(REAL, comment="Short-circuit level margin in MVA")
+    status = Column(
+        Enum(TransformerStatus, name="transformer_status"),
+        nullable=True,
+        comment="Margin status indicator from DEDDIE (RED, ORANGE, GREEN)",
+    )
 
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)

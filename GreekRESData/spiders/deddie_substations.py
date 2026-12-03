@@ -39,6 +39,7 @@ class DEDDIESubstationsSpider(scrapy.Spider):
         "nominal_power": "ISXY_TOT",
         "thermal_margin": "TTHP",
         "short_circuit_margin": "TPBK",
+        "status": "MARGIN_ICON"
     }
 
     def _load_substation(self, record):

@@ -24,6 +24,7 @@ from GreekRESData.models import (
     PVPlant,
     Substation,
     SubstationTransformer,
+    TransformerStatus,
 )
 from GreekRESData.utils import (
     best_fuzzy_match,
@@ -656,7 +657,21 @@ class SubstationTransformerPostgresPipeline:
         "nominal_power",
         "thermal_margin",
         "short_circuit_margin",
+        "status",
     )
+
+    @staticmethod
+    def _parse_status(value) -> TransformerStatus | None:
+        if value is None:
+            return None
+        if isinstance(value, TransformerStatus):
+            return value
+        normalized = str(value).strip().upper()
+        try:
+            return TransformerStatus[normalized]
+        except KeyError:
+            logger.warning("Unrecognized transformer status %r; storing NULL", value)
+            return None
 
     def __init__(self, database_url, batch_size=500, stats=None):
         self.database_url = database_url
@@ -703,7 +718,10 @@ class SubstationTransformerPostgresPipeline:
         self._buffer[(substation_name, name)] = {
             "substation_name": substation_name,
             "name": name,
-            **{col: adapter.get(col) for col in self.VALUE_COLUMNS},
+            "nominal_power": adapter.get("nominal_power"),
+            "thermal_margin": adapter.get("thermal_margin"),
+            "short_circuit_margin": adapter.get("short_circuit_margin"),
+            "status": self._parse_status(adapter.get("status")),
         }
         if len(self._buffer) >= self.batch_size:
             self._flush()

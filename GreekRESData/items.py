@@ -132,7 +132,7 @@ class SubstationTransformerItem(scrapy.Item):
     nominal_power = scrapy.Field(input_processor=MapCompose(to_float), output_processor=TakeFirst())
     thermal_margin = scrapy.Field(input_processor=MapCompose(to_float), output_processor=TakeFirst())
     short_circuit_margin = scrapy.Field(input_processor=MapCompose(to_float), output_processor=TakeFirst())
-
+    status = _text_field()
 
 class SubstationTransformerLoader(ItemLoader):
     default_item_class = SubstationTransformerItem
