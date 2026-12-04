@@ -277,6 +277,11 @@ class Substation(Base):
         cascade="all, delete-orphan",
     )
     res_plants = relationship("RESPlant", back_populates="substation")
+    curtailments = relationship(
+        "TransformerCurtailment",
+        back_populates="substation",
+        passive_deletes=True,
+    )
 
 
 class TransformerStatus(str, enum.Enum):
@@ -320,8 +325,64 @@ class SubstationTransformer(Base):
 
     substation = relationship("Substation", back_populates="transformers")
     res_plants = relationship("RESPlant", back_populates="transformer")
+    curtailments = relationship(
+        "TransformerCurtailment",
+        back_populates="transformer",
+        passive_deletes=True,
+    )
 
     __table_args__ = (
         UniqueConstraint("substation_id", "name", name="uq_substation_transformers_substation_id_name"),
         Index("ix_substation_transformers_substation_id", "substation_id"),
+    )
+
+
+class TransformerCurtailment(Base):
+    """
+    Weak entity storing 15-minute RES curtailment time-series per HV/MV
+    transformer as a TimescaleDB hypertable.
+
+    Sourced from DEDDIE's curtailment reports issued per ADMIE's orders
+    (``apokopes-stathmon-ape-sithya-kat-entoli-admhe``). Keyed by
+    ``(transformer_id, ts)`` with ``transformer_id`` referencing
+    ``substation_transformers.id`` and partitioned on ``ts``.
+    """
+
+    __tablename__ = "transformer_curtailments"
+
+    transformer_id = Column(
+        Integer,
+        ForeignKey("substation_transformers.id", ondelete="CASCADE"),
+        primary_key=True,
+        comment="Identifying FK to substation_transformers.id",
+    )
+    ts = Column(
+        DateTime(timezone=True),
+        primary_key=True,
+        comment="UTC start timestamp of the 15-minute interval",
+    )
+    substation_id = Column(
+        Integer,
+        ForeignKey("substations.id", ondelete="CASCADE"),
+        nullable=False,
+        comment="FK to substations.id",
+    )
+    curtailed_power_mw = Column(
+        REAL,
+        nullable=False,
+        comment="Total installed RES power curtailed on this transformer during the interval (MW)",
+    )
+    curtailed_plant_count = Column(
+        Integer,
+        nullable=False,
+        server_default="0",
+        comment="Number of RES plants curtailed on this transformer during the interval",
+    )
+
+    transformer = relationship("SubstationTransformer", back_populates="curtailments")
+    substation = relationship("Substation", back_populates="curtailments")
+
+    __table_args__ = (
+        Index("ix_transformer_curtailments_ts", "ts"),
+        Index("ix_transformer_curtailments_substation_id", "substation_id"),
     )

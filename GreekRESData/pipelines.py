@@ -18,6 +18,7 @@ from GreekRESData.items import (
     RESPlantTransformerItem,
     SubstationItem,
     SubstationTransformerItem,
+    TransformerCurtailmentDayItem,
 )
 from GreekRESData.models import (
     PVGISCell,
@@ -27,12 +28,13 @@ from GreekRESData.models import (
     RESPlant,
     Substation,
     SubstationTransformer,
+    TransformerCurtailment,
     TransformerStatus,
 )
 from GreekRESData.utils import (
     best_fuzzy_match,
     compact_name,
-    extract_transformer_unit,
+    extract_transformer_units,
     normalize_greek_name,
 )
 
@@ -372,30 +374,22 @@ class PVGISPostgresPipeline:
         return item
 
 
-class RESPlantTransformerPostgresPipeline:
+class SubstationTransformerCatalog:
     """
-    Updates ``res_plants.(substation_id, transformer_id)`` in batches from
-    ``RESPlantTransformerItem`` objects yielded by the ``deddie_registry`` spider.
+    In-memory catalog of ``substations`` and ``substation_transformers`` with
+    Greek-aware normalization and unit-guarded fuzzy resolution.
 
-    Matches spreadsheet substation and transformer names against ``substations``
-    and ``substation_transformers`` using Greek-aware normalization (stripping
-    diacritics, case folding, Latin/Greek homoglyph unification, ``Μ/Σ``
-    normalization) and unit-guarded fuzzy fallback so minor formatting
-    differences between DEDDIE sources still resolve reliably.
+    Shared by ``RESPlantTransformerPostgresPipeline`` and
+    ``TransformerCurtailmentPostgresPipeline`` so spreadsheet names from
+    DEDDIE/ADMIE resolve consistently against the canonical WebAPE catalog.
     """
 
-    REQUIRED_FIELDS = ("plant_id",)
     SUBSTATION_FUZZY_THRESHOLD = 0.85
     WITHIN_SUB_TRANSFORMER_FUZZY_THRESHOLD = 0.80
-    GLOBAL_TRANSFORMER_FUZZY_THRESHOLD = 0.88
+    GLOBAL_TRANSFORMER_FUZZY_THRESHOLD = 0.90
 
-    def __init__(self, database_url, batch_size=500, stats=None):
-        self.database_url = database_url
-        self.batch_size = batch_size
-        self.stats = stats
-        self.engine = None
-        self._buffer = {}
-        self._lookup_loaded = False
+    def __init__(self):
+        self._loaded = False
         self._sub_by_norm = {}
         self._sub_by_compact = {}
         self._sub_candidates = []
@@ -406,6 +400,233 @@ class RESPlantTransformerPostgresPipeline:
         self._tf_by_sub_and_unit = {}
         self._tf_by_sub = {}
         self._all_tf_candidates = []
+        self._cache = {}
+
+    def ensure_loaded(self, connection):
+        if self._loaded:
+            return
+
+        sub_by_norm = {}
+        sub_by_compact = {}
+        sub_candidates = []
+        sub_id_to_norm = {}
+
+        for sub_id, sub_name in connection.execute(select(Substation.id, Substation.name)):
+            sub_id = int(sub_id)
+            norm = normalize_greek_name(sub_name)
+            if not norm:
+                continue
+            compact = compact_name(norm)
+            sub_id_to_norm[sub_id] = (norm, compact)
+            sub_by_norm[norm] = sub_id
+            sub_by_compact[compact] = sub_id
+            sub_candidates.append((norm, sub_id))
+
+        tf_by_pair = {}
+        tf_by_compact_pair = {}
+        tf_by_norm = {}
+        tf_by_compact = {}
+        ambiguous_norm = set()
+        ambiguous_compact = set()
+        tf_by_sub_and_unit = {}
+        ambiguous_sub_unit = set()
+        tf_by_sub = {}
+        all_tf_candidates = []
+
+        tf_stmt = select(
+            SubstationTransformer.id,
+            SubstationTransformer.substation_id,
+            SubstationTransformer.name,
+        )
+        for tf_id, sub_id, tf_name in connection.execute(tf_stmt):
+            tf_id = int(tf_id)
+            sub_id = int(sub_id)
+            norm_tf = normalize_greek_name(tf_name)
+            if not norm_tf:
+                continue
+            compact_tf = compact_name(norm_tf)
+            units = extract_transformer_units(norm_tf)
+            unit_set = set(units)
+            target = (sub_id, tf_id)
+
+            sub_keys = sub_id_to_norm.get(sub_id)
+            if sub_keys is not None:
+                norm_sub, compact_sub = sub_keys
+                tf_by_pair[(norm_sub, norm_tf)] = target
+                tf_by_compact_pair[(compact_sub, compact_tf)] = target
+
+            if norm_tf not in ambiguous_norm:
+                if norm_tf in tf_by_norm and tf_by_norm[norm_tf] != target:
+                    del tf_by_norm[norm_tf]
+                    ambiguous_norm.add(norm_tf)
+                else:
+                    tf_by_norm[norm_tf] = target
+
+            if compact_tf not in ambiguous_compact:
+                if compact_tf in tf_by_compact and tf_by_compact[compact_tf] != target:
+                    del tf_by_compact[compact_tf]
+                    ambiguous_compact.add(compact_tf)
+                else:
+                    tf_by_compact[compact_tf] = target
+
+            for unit in units:
+                su_key = (sub_id, unit)
+                if su_key not in ambiguous_sub_unit:
+                    if su_key in tf_by_sub_and_unit and tf_by_sub_and_unit[su_key] != tf_id:
+                        del tf_by_sub_and_unit[su_key]
+                        ambiguous_sub_unit.add(su_key)
+                    else:
+                        tf_by_sub_and_unit[su_key] = tf_id
+
+            tf_by_sub.setdefault(sub_id, []).append((norm_tf, compact_tf, unit_set, tf_id))
+            all_tf_candidates.append((norm_tf, unit_set, target))
+
+        self._sub_by_norm = sub_by_norm
+        self._sub_by_compact = sub_by_compact
+        self._sub_candidates = sub_candidates
+        self._tf_by_pair = tf_by_pair
+        self._tf_by_compact_pair = tf_by_compact_pair
+        self._tf_by_norm = tf_by_norm
+        self._tf_by_compact = tf_by_compact
+        self._tf_by_sub_and_unit = tf_by_sub_and_unit
+        self._tf_by_sub = tf_by_sub
+        self._all_tf_candidates = all_tf_candidates
+        self._cache.clear()
+        self._loaded = True
+
+    def _resolve_substation_id(self, norm_sub: str | None, compact_sub: str | None) -> int | None:
+        if not norm_sub:
+            return None
+        sub_id = self._sub_by_norm.get(norm_sub)
+        if sub_id is not None:
+            return sub_id
+        sub_id = self._sub_by_compact.get(compact_sub)
+        if sub_id is not None:
+            return sub_id
+        return best_fuzzy_match(norm_sub, self._sub_candidates, self.SUBSTATION_FUZZY_THRESHOLD)
+
+    def resolve(
+        self,
+        substation_name: str | None,
+        transformer_name: str | None,
+    ) -> tuple[int | None, int | None, bool, bool]:
+        """
+        Resolve ``(substation_name, transformer_name)`` to
+        ``(substation_id, transformer_id, should_update, transformer_unmatched)``.
+        """
+        cache_key = (substation_name, transformer_name)
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        result = self._resolve_uncached(substation_name, transformer_name)
+        self._cache[cache_key] = result
+        return result
+
+    def _resolve_uncached(
+        self,
+        substation_name: str | None,
+        transformer_name: str | None,
+    ) -> tuple[int | None, int | None, bool, bool]:
+        norm_sub = normalize_greek_name(substation_name)
+        compact_sub = compact_name(norm_sub)
+        norm_tf = normalize_greek_name(transformer_name)
+        compact_tf = compact_name(norm_tf)
+
+        if not norm_sub and not norm_tf:
+            return None, None, True, False
+
+        # 1. Exact normalized (substation, transformer) pair match.
+        if norm_sub and norm_tf:
+            pair_hit = self._tf_by_pair.get((norm_sub, norm_tf))
+            if pair_hit is None:
+                pair_hit = self._tf_by_compact_pair.get((compact_sub, compact_tf))
+            if pair_hit is not None:
+                return pair_hit[0], pair_hit[1], True, False
+
+        # 2. Resolve substation_id (normalized exact or token-order-aware fuzzy).
+        sub_id = self._resolve_substation_id(norm_sub, compact_sub)
+
+        if not norm_tf:
+            if sub_id is not None:
+                return sub_id, None, True, False
+            return None, None, False, False
+
+        tf_units = set(extract_transformer_units(norm_tf))
+
+        # 3. Match transformer within the resolved substation.
+        if sub_id is not None:
+            sub_tfs = self._tf_by_sub.get(sub_id, ())
+            for cand_norm, cand_compact, _cand_units, tf_id in sub_tfs:
+                if cand_norm == norm_tf or cand_compact == compact_tf:
+                    return sub_id, tf_id, True, False
+
+            if len(tf_units) == 1:
+                unit_hit = self._tf_by_sub_and_unit.get((sub_id, next(iter(tf_units))))
+                if unit_hit is not None:
+                    return sub_id, unit_hit, True, False
+
+            eligible = [
+                (cand_norm, tf_id)
+                for cand_norm, _cand_compact, cand_units, tf_id in sub_tfs
+                if not tf_units or not cand_units or bool(tf_units & cand_units)
+            ]
+            fuzzy_tf_id = best_fuzzy_match(
+                norm_tf, eligible, self.WITHIN_SUB_TRANSFORMER_FUZZY_THRESHOLD
+            )
+            if fuzzy_tf_id is not None:
+                return sub_id, fuzzy_tf_id, True, False
+
+        # 4. Unambiguous global normalized transformer match (including "<substation> <tf>"
+        #    when spreadsheets use a short unit label like "ΜΣ1" alongside nominative substation).
+        global_hit = self._tf_by_norm.get(norm_tf)
+        if global_hit is None:
+            global_hit = self._tf_by_compact.get(compact_tf)
+        if global_hit is None and norm_sub and norm_sub not in norm_tf:
+            combined_norm = f"{norm_sub} {norm_tf}"
+            global_hit = self._tf_by_norm.get(combined_norm)
+            if global_hit is None:
+                global_hit = self._tf_by_compact.get(compact_name(combined_norm))
+        if global_hit is not None:
+            return global_hit[0], global_hit[1], True, False
+
+        # 5. Strict unit-guarded global fuzzy transformer match.
+        global_eligible = [
+            (cand_norm, target)
+            for cand_norm, cand_units, target in self._all_tf_candidates
+            if (not tf_units and not cand_units) or (bool(tf_units) and bool(tf_units & cand_units))
+        ]
+        fuzzy_global = best_fuzzy_match(
+            norm_tf, global_eligible, self.GLOBAL_TRANSFORMER_FUZZY_THRESHOLD
+        )
+        if fuzzy_global is not None:
+            return fuzzy_global[0], fuzzy_global[1], True, False
+
+        # 6. Substation matched, transformer did not: still persist substation_id.
+        if sub_id is not None:
+            return sub_id, None, True, True
+
+        return None, None, False, True
+
+
+class RESPlantTransformerPostgresPipeline:
+    """
+    Updates ``res_plants.(substation_id, transformer_id)`` in batches from
+    ``RESPlantTransformerItem`` objects yielded by the ``deddie_registry`` and
+    ``admie_registry`` spiders.
+
+    Delegates substation and transformer matching to ``SubstationTransformerCatalog``.
+    """
+
+    REQUIRED_FIELDS = ("plant_id",)
+
+    def __init__(self, database_url, batch_size=500, stats=None):
+        self.database_url = database_url
+        self.batch_size = batch_size
+        self.stats = stats
+        self.engine = None
+        self._buffer = {}
+        self._catalog = SubstationTransformerCatalog()
 
     @classmethod
     def from_crawler(cls, crawler):
@@ -452,188 +673,14 @@ class RESPlantTransformerPostgresPipeline:
         return item
 
     def _ensure_catalog_loaded(self, connection):
-        if self._lookup_loaded:
-            return
-
-        sub_by_norm = {}
-        sub_by_compact = {}
-        sub_candidates = []
-        sub_id_to_norm = {}
-
-        for sub_id, sub_name in connection.execute(select(Substation.id, Substation.name)):
-            sub_id = int(sub_id)
-            norm = normalize_greek_name(sub_name)
-            if not norm:
-                continue
-            compact = compact_name(norm)
-            sub_id_to_norm[sub_id] = (norm, compact)
-            sub_by_norm[norm] = sub_id
-            sub_by_compact[compact] = sub_id
-            sub_candidates.append((norm, sub_id))
-
-        tf_by_pair = {}
-        tf_by_compact_pair = {}
-        tf_by_norm = {}
-        tf_by_compact = {}
-        ambiguous_norm = set()
-        ambiguous_compact = set()
-        tf_by_sub_and_unit = {}
-        ambiguous_sub_unit = set()
-        tf_by_sub = {}
-        all_tf_candidates = []
-
-        tf_stmt = select(
-            SubstationTransformer.id,
-            SubstationTransformer.substation_id,
-            SubstationTransformer.name,
-        )
-        for tf_id, sub_id, tf_name in connection.execute(tf_stmt):
-            tf_id = int(tf_id)
-            sub_id = int(sub_id)
-            norm_tf = normalize_greek_name(tf_name)
-            if not norm_tf:
-                continue
-            compact_tf = compact_name(norm_tf)
-            unit = extract_transformer_unit(norm_tf)
-            target = (sub_id, tf_id)
-
-            sub_keys = sub_id_to_norm.get(sub_id)
-            if sub_keys is not None:
-                norm_sub, compact_sub = sub_keys
-                tf_by_pair[(norm_sub, norm_tf)] = target
-                tf_by_compact_pair[(compact_sub, compact_tf)] = target
-
-            if norm_tf not in ambiguous_norm:
-                if norm_tf in tf_by_norm and tf_by_norm[norm_tf] != target:
-                    del tf_by_norm[norm_tf]
-                    ambiguous_norm.add(norm_tf)
-                else:
-                    tf_by_norm[norm_tf] = target
-
-            if compact_tf not in ambiguous_compact:
-                if compact_tf in tf_by_compact and tf_by_compact[compact_tf] != target:
-                    del tf_by_compact[compact_tf]
-                    ambiguous_compact.add(compact_tf)
-                else:
-                    tf_by_compact[compact_tf] = target
-
-            if unit is not None:
-                su_key = (sub_id, unit)
-                if su_key not in ambiguous_sub_unit:
-                    if su_key in tf_by_sub_and_unit and tf_by_sub_and_unit[su_key] != tf_id:
-                        del tf_by_sub_and_unit[su_key]
-                        ambiguous_sub_unit.add(su_key)
-                    else:
-                        tf_by_sub_and_unit[su_key] = tf_id
-
-            tf_by_sub.setdefault(sub_id, []).append((norm_tf, compact_tf, unit, tf_id))
-            all_tf_candidates.append((norm_tf, unit, target))
-
-        self._sub_by_norm = sub_by_norm
-        self._sub_by_compact = sub_by_compact
-        self._sub_candidates = sub_candidates
-        self._tf_by_pair = tf_by_pair
-        self._tf_by_compact_pair = tf_by_compact_pair
-        self._tf_by_norm = tf_by_norm
-        self._tf_by_compact = tf_by_compact
-        self._tf_by_sub_and_unit = tf_by_sub_and_unit
-        self._tf_by_sub = tf_by_sub
-        self._all_tf_candidates = all_tf_candidates
-        self._lookup_loaded = True
-
-    def _resolve_substation_id(self, norm_sub: str | None, compact_sub: str | None) -> int | None:
-        if not norm_sub:
-            return None
-        sub_id = self._sub_by_norm.get(norm_sub)
-        if sub_id is not None:
-            return sub_id
-        sub_id = self._sub_by_compact.get(compact_sub)
-        if sub_id is not None:
-            return sub_id
-        return best_fuzzy_match(norm_sub, self._sub_candidates, self.SUBSTATION_FUZZY_THRESHOLD)
+        self._catalog.ensure_loaded(connection)
 
     def _resolve_transformer(
         self,
         substation_name: str | None,
         transformer_name: str | None,
     ) -> tuple[int | None, int | None, bool, bool]:
-        """
-        Resolve ``(substation_name, transformer_name)`` to
-        ``(substation_id, transformer_id, should_update, transformer_unmatched)``.
-        """
-        norm_sub = normalize_greek_name(substation_name)
-        compact_sub = compact_name(norm_sub)
-        norm_tf = normalize_greek_name(transformer_name)
-        compact_tf = compact_name(norm_tf)
-
-        if not norm_sub and not norm_tf:
-            return None, None, True, False
-
-        # 1. Exact normalized (substation, transformer) pair match.
-        if norm_sub and norm_tf:
-            pair_hit = self._tf_by_pair.get((norm_sub, norm_tf))
-            if pair_hit is None:
-                pair_hit = self._tf_by_compact_pair.get((compact_sub, compact_tf))
-            if pair_hit is not None:
-                return pair_hit[0], pair_hit[1], True, False
-
-        # 2. Resolve substation_id (normalized exact or fuzzy).
-        sub_id = self._resolve_substation_id(norm_sub, compact_sub)
-
-        if not norm_tf:
-            if sub_id is not None:
-                return sub_id, None, True, False
-            return None, None, False, False
-
-        tf_unit = extract_transformer_unit(norm_tf)
-
-        # 3. Match transformer within the resolved substation.
-        if sub_id is not None:
-            sub_tfs = self._tf_by_sub.get(sub_id, ())
-            for cand_norm, cand_compact, _cand_unit, tf_id in sub_tfs:
-                if cand_norm == norm_tf or cand_compact == compact_tf:
-                    return sub_id, tf_id, True, False
-
-            if tf_unit is not None:
-                unit_hit = self._tf_by_sub_and_unit.get((sub_id, tf_unit))
-                if unit_hit is not None:
-                    return sub_id, unit_hit, True, False
-
-            eligible = [
-                (cand_norm, tf_id)
-                for cand_norm, _cand_compact, cand_unit, tf_id in sub_tfs
-                if tf_unit is None or cand_unit is None or cand_unit == tf_unit
-            ]
-            fuzzy_tf_id = best_fuzzy_match(
-                norm_tf, eligible, self.WITHIN_SUB_TRANSFORMER_FUZZY_THRESHOLD
-            )
-            if fuzzy_tf_id is not None:
-                return sub_id, fuzzy_tf_id, True, False
-
-        # 4. Unambiguous global normalized transformer match.
-        global_hit = self._tf_by_norm.get(norm_tf)
-        if global_hit is None:
-            global_hit = self._tf_by_compact.get(compact_tf)
-        if global_hit is not None:
-            return global_hit[0], global_hit[1], True, False
-
-        # 5. Strict unit-guarded global fuzzy transformer match.
-        global_eligible = [
-            (cand_norm, target)
-            for cand_norm, cand_unit, target in self._all_tf_candidates
-            if (tf_unit is None and cand_unit is None) or (tf_unit is not None and cand_unit == tf_unit)
-        ]
-        fuzzy_global = best_fuzzy_match(
-            norm_tf, global_eligible, self.GLOBAL_TRANSFORMER_FUZZY_THRESHOLD
-        )
-        if fuzzy_global is not None:
-            return fuzzy_global[0], fuzzy_global[1], True, False
-
-        # 6. Substation matched, transformer did not: still persist substation_id.
-        if sub_id is not None:
-            return sub_id, None, True, True
-
-        return None, None, False, True
+        return self._catalog.resolve(substation_name, transformer_name)
 
     def _flush(self):
         if not self._buffer or self.engine is None:
@@ -694,6 +741,138 @@ class RESPlantTransformerPostgresPipeline:
 
         if self.stats is not None and update_rows:
             self.stats.inc_value("res_plants/transformer_updated", len(update_rows))
+
+
+class TransformerCurtailmentPostgresPipeline:
+    """
+    Persists ``TransformerCurtailmentDayItem`` objects into the
+    ``transformer_curtailments`` TimescaleDB hypertable.
+
+    Resolves each entry's ``(substation_name, transformer_name)`` against
+    ``substations`` and ``substation_transformers`` via
+    ``SubstationTransformerCatalog``. When multiple raw spreadsheet entries on
+    the same day resolve to the same ``transformer_id`` (e.g. spelling variants
+    or parallel ``ΣΥΝΟΛΟ ... ΜΣ2-... ΜΣ1`` records), their curtailed power and
+    plant counts are summed per ``(transformer_id, ts)`` before batch-upserting
+    in a single transaction per day. Unmatched transformers (such as private
+    ``(ιδιωτ.)`` substations absent from WebAPE) are skipped and summarized.
+
+    Settings:
+        DATABASE_URL               SQLAlchemy URL, e.g. postgresql+psycopg://user:pass@host:5432/db
+        CURTAILMENT_DB_BATCH_SIZE  Rows per INSERT ... ON CONFLICT statement (default 2000)
+    """
+
+    REQUIRED_FIELDS = ("report_date",)
+
+    def __init__(self, database_url, batch_size=2000, stats=None):
+        self.database_url = database_url
+        self.batch_size = batch_size
+        self.stats = stats
+        self.engine = None
+        self._catalog = SubstationTransformerCatalog()
+        self._unmatched_pairs = set()
+
+    @classmethod
+    def from_crawler(cls, crawler):
+        database_url = crawler.settings.get("DATABASE_URL")
+        if not database_url:
+            raise NotConfigured("DATABASE_URL is not set")
+        batch_size = crawler.settings.getint("CURTAILMENT_DB_BATCH_SIZE", 2000)
+        return cls(
+            database_url=database_url,
+            batch_size=batch_size,
+            stats=crawler.stats,
+        )
+
+    def open_spider(self):
+        self.engine = create_engine(self.database_url, pool_pre_ping=True)
+
+    def close_spider(self):
+        try:
+            if self._unmatched_pairs:
+                logger.warning(
+                    "Skipped %d distinct unmatched (substation, transformer) pair(s) across crawl (e.g. %s)",
+                    len(self._unmatched_pairs),
+                    sorted(self._unmatched_pairs)[:15],
+                )
+        finally:
+            if self.engine is not None:
+                self.engine.dispose()
+
+    def process_item(self, item):
+        if not isinstance(item, TransformerCurtailmentDayItem):
+            return item
+
+        adapter = ItemAdapter(item)
+        missing = [f for f in self.REQUIRED_FIELDS if adapter.get(f) is None]
+        if missing:
+            raise DropItem(
+                f"Missing required field(s) {missing} in TransformerCurtailmentDayItem: {adapter.asdict()!r}"
+            )
+
+        entries = adapter.get("entries") or []
+        if not entries:
+            return item
+
+        merged: dict[tuple[int, object], dict] = {}
+        day_unmatched = 0
+
+        with self.engine.begin() as connection:
+            self._catalog.ensure_loaded(connection)
+
+            for entry in entries:
+                sub_name = entry.get("substation_name")
+                tf_name = entry.get("transformer_name")
+                sub_id, tf_id, _should_update, _tf_unmatched = self._catalog.resolve(
+                    sub_name, tf_name
+                )
+                if sub_id is None or tf_id is None:
+                    day_unmatched += 1
+                    self._unmatched_pairs.add((sub_name or "", tf_name or ""))
+                    continue
+
+                for quarter in entry.get("quarters") or ():
+                    ts = quarter["ts"]
+                    key = (tf_id, ts)
+                    existing = merged.get(key)
+                    power_mw = float(quarter.get("curtailed_power_mw") or 0.0)
+                    plant_count = int(quarter.get("curtailed_plant_count") or 0)
+                    if existing is None:
+                        merged[key] = {
+                            "transformer_id": tf_id,
+                            "ts": ts,
+                            "substation_id": sub_id,
+                            "curtailed_power_mw": power_mw,
+                            "curtailed_plant_count": plant_count,
+                        }
+                    else:
+                        existing["curtailed_power_mw"] += power_mw
+                        existing["curtailed_plant_count"] += plant_count
+
+            rows = list(merged.values())
+            for start in range(0, len(rows), self.batch_size):
+                batch = rows[start : start + self.batch_size]
+                stmt = insert(TransformerCurtailment).values(batch)
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=[
+                        TransformerCurtailment.transformer_id,
+                        TransformerCurtailment.ts,
+                    ],
+                    set_={
+                        "substation_id": stmt.excluded.substation_id,
+                        "curtailed_power_mw": stmt.excluded.curtailed_power_mw,
+                        "curtailed_plant_count": stmt.excluded.curtailed_plant_count,
+                    },
+                )
+                connection.execute(stmt)
+
+        if self.stats is not None:
+            self.stats.inc_value("transformer_curtailments/days_upserted", 1)
+            self.stats.inc_value("transformer_curtailments/rows_upserted", len(rows))
+            if day_unmatched:
+                self.stats.inc_value("transformer_curtailments/unmatched_entries", day_unmatched)
+
+        return item
 
 
 class SubstationPostgresPipeline:

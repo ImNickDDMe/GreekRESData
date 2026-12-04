@@ -3,15 +3,18 @@ Shared parsing, geometry (EWKT), and Greek name matching helpers used across
 items, pipelines, and spiders.
 """
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from difflib import SequenceMatcher
 import math
 import re
 import unicodedata
+from zoneinfo import ZoneInfo
 
 from shapely import force_2d
 from shapely.errors import ShapelyError
 from shapely.geometry import MultiPoint, MultiPolygon, Point, Polygon, shape
+
+ATHENS_TZ = ZoneInfo("Europe/Athens")
 
 # Values RAE/DEDDIE use as "no value" in free-text fields.
 NULL_PLACEHOLDERS = {"", "-", "--", "none", "null", "n/a"}
@@ -97,6 +100,23 @@ def to_pvgis_datetime(value):
         return datetime.strptime(raw, "%Y%m%d:%H%M").replace(tzinfo=timezone.utc)
     except ValueError:
         return None
+
+
+def athens_local_to_utc(report_date: date, local_time: time) -> datetime | None:
+    """
+    Convert a Greek local ``(date, time)`` in ``Europe/Athens`` to a UTC
+    timezone-aware ``datetime``.
+
+    Returns ``None`` for nonexistent wall-clock times during the spring-forward
+    DST gap (e.g. ``03:00``–``03:45`` on the last Sunday of March) so they
+    cannot collide with ``04:00``–``04:45`` after UTC conversion.
+    """
+    naive = datetime.combine(report_date, local_time)
+    local_dt = naive.replace(tzinfo=ATHENS_TZ)
+    utc_dt = local_dt.astimezone(timezone.utc)
+    if utc_dt.astimezone(ATHENS_TZ).replace(tzinfo=None) != naive:
+        return None
+    return utc_dt
 
 
 # ---------------------------------------------------------------------------
@@ -207,26 +227,51 @@ def compact_name(normalized: str | None) -> str | None:
     return normalized.replace(" ", "") if normalized else None
 
 
-def extract_transformer_unit(normalized: str | None) -> str | None:
-    """Extract the transformer unit number (e.g. '1' from 'ΒΟΛΟΣ ΒΙΠΕ ΜΣ1' or '1')."""
+def extract_transformer_units(normalized: str | None) -> tuple[str, ...]:
+    """
+    Extract all distinct transformer unit numbers in order of appearance.
+
+    Handles both single-unit names (e.g. ``ΒΟΛΟΣ ΒΙΠΕ ΜΣ1`` or ``1`` -> ``('1',)``)
+    and combined/parallel DEDDIE records (e.g. ``ΣΥΝΟΛΟ ΑΚΤΙΟ ΜΣ2 ΑΚΤΙΟ ΜΣ1``
+    -> ``('2', '1')``).
+    """
     if not normalized:
-        return None
-    match = _MS_UNIT_EXTRACT_RE.search(normalized)
-    if match:
-        return match.group(1)
+        return ()
+    units = list(dict.fromkeys(_MS_UNIT_EXTRACT_RE.findall(normalized)))
+    if units:
+        return tuple(units)
     match = _TRAILING_NUM_RE.search(normalized)
     if match:
-        return match.group(1)
-    return None
+        return (match.group(1),)
+    return ()
+
+
+def extract_transformer_unit(normalized: str | None) -> str | None:
+    """Extract the primary transformer unit number (e.g. '1' from 'ΒΟΛΟΣ ΒΙΠΕ ΜΣ1' or '1')."""
+    units = extract_transformer_units(normalized)
+    return units[0] if units else None
+
+
+def _token_sorted(normalized: str) -> str:
+    return " ".join(sorted(normalized.split()))
 
 
 def best_fuzzy_match(query: str, candidates: list[tuple[str, object]], threshold: float):
-    """Return the unique highest-scoring candidate with similarity >= threshold, or None."""
+    """
+    Return the unique highest-scoring candidate with similarity >= threshold, or None.
+
+    Compares both direct string similarity and token-sorted similarity so
+    word-order variants (e.g. ``ΛΑΡΙΣΑ ΚΥΤ`` vs ``ΚΥΤ ΛΑΡΙΣΑΣ``) match cleanly.
+    """
+    q_sorted = _token_sorted(query)
     best_score = 0.0
     best_payload = None
     tied = False
     for cand_text, payload in candidates:
-        score = SequenceMatcher(None, query, cand_text).ratio()
+        score = max(
+            SequenceMatcher(None, query, cand_text).ratio(),
+            SequenceMatcher(None, q_sorted, _token_sorted(cand_text)).ratio(),
+        )
         if score > best_score:
             best_score = score
             best_payload = payload

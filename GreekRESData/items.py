@@ -159,3 +159,26 @@ class SubstationTransformerItem(scrapy.Item):
 class SubstationTransformerLoader(ItemLoader):
     default_item_class = SubstationTransformerItem
     default_output_processor = TakeFirst()
+
+
+class TransformerCurtailmentDayItem(scrapy.Item):
+    """
+    Aggregated 15-minute RES curtailment totals for one report day from
+    DEDDIE's ADMIE-ordered curtailment spreadsheets.
+
+    Holds day metadata plus a list of per-(substation_name, transformer_name)
+    entries so the pipeline can resolve transformers against
+    ``substation_transformers``, sum any raw entries resolving to the same
+    ``transformer_id``, and batch-upsert into ``transformer_curtailments`` in
+    a single transaction per day.
+    """
+
+    report_date = scrapy.Field(input_processor=MapCompose(to_date), output_processor=TakeFirst())
+    source_url = _text_field()
+    sheet_name = _text_field()
+    entries = scrapy.Field(output_processor=Identity())
+
+
+class TransformerCurtailmentDayLoader(ItemLoader):
+    default_item_class = TransformerCurtailmentDayItem
+    default_output_processor = TakeFirst()

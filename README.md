@@ -8,10 +8,11 @@ Scrapy + PostgreSQL (PostGIS, H3, TimescaleDB) data pipeline for collecting Gree
 - **RAE Protected Zones WFS Scraper (`rae_protected_zones`)**: Paginates through RAE's `rae_status:V_ZONES_APOKLEISMOU_GEO` WFS 2.0.0 layer, normalizes zone names (`onomasia`), designations (`xarakthrismos`), Kallikratis administrative divisions, and `MULTIPOLYGON` EWKT geometries, and upserts in batches into `protected_zones` via `ProtectedZonePostgresPipeline`.
 - **DEDDIE Substations & Transformers Scraper (`deddie_substations`)**: Fetches HV/MV substation locations, per-transformer technical margins (nominal power, thermal margin, short-circuit margin in MVA), and margin status (`RED` / `ORANGE` / `GREEN`) from DEDDIE's WebAPE margins API, groups records by substation so each unique `SubstationItem` is yielded before its `SubstationTransformerItem`s, and upserts them via two dedicated pipelines (`SubstationPostgresPipeline` and `SubstationTransformerPostgresPipeline`).
 - **DEDDIE Connection Registry Scraper (`deddie_registry`)**: Downloads DEDDIE's RES/CHP connection registry spreadsheet from `https://deddie.gr/el/ypiresies/ape-sithya/`, parses it with `pandas` (`openpyxl`) after dropping the title banner row, matches `RESPlant.license_reference` against `Άδεια Παραγωγής (ΑΔ ΡΑΕ)` (preferring rows with transformer/substation info that are non-cancelled and activated), and resolves `Υποσταθμός ΥΤ / ΜΤ` and `Μετασχηματιστής ΥΤ / ΜΤ` against `substations` and `substation_transformers` using Greek-aware normalization (diacritics, case, Latin/Greek homoglyphs, `Μ/Σ` variants) and unit-guarded fuzzy fallback to update `res_plants.substation_id` and `res_plants.transformer_id`.
+- **DEDDIE ADMIE-Ordered Curtailments Scraper (`deddie_curtailments`)**: Discovers and downloads all monthly/annual Excel curtailment reports from `https://www.deddie.gr/el/ypiresies/ananeosimes-piges-energeias/apokopes-stathmon-ape-sithya-kat-entoli-admhe/` (2024–present), handles all layout revisions (2024 master-list join via `Α/Α`, 2025 self-contained daily sheets including swapped-column detection, and 2026+ legend banners), aggregates installed curtailed RES capacity (MW) and curtailed plant counts per transformer across all 15-minute intervals of each curtailment day (converting `Europe/Athens` local times to UTC), fuzzy-matches transformers against `substations`/`substation_transformers` via the shared `SubstationTransformerCatalog` (summing spelling variants and combined `ΣΥΝΟΛΟ` units), and batch-upserts into the `transformer_curtailments` TimescaleDB hypertable.
 - **Automatic Spatial & H3 Indexing (`res_plants`)**: Stored generated columns automatically compute each plant's representative point (`location`), **H3 resolution-7** cell (`h3_res7`), and that cell's centroid (`h3_centroid`) on every insert/update — no materialized views or refreshes needed.
 - **PVGIS 6 Hourly Time-Series Scraper (`pvgis_power`)**: Queries `https://photovoltaic-geographic-information-system.ec.europa.eu/api/v6/power/broadband` (2014–2025 coverage, global land + 25 km offshore) for every distinct H3 resolution-7 cell centroid of `PHOTOVOLTAIC` rows in `res_plants` (grouping plants per cell to avoid redundant API calls), with resumable crawls (`skip_existing`), status filtering, optimal orientation & tilt, single-slot AutoThrottle, exponential `Retry-After` backoff on `429`s, and clean exit after 3 retries (`rate_limited_429`).
 - **TimescaleDB Ingestion**: Persists weak-entity plant metadata in `pvgis_cells` and batch-upserts hourly time-series into the `pvgis_hourly` TimescaleDB hypertable via SQLAlchemy ORM models (`PVGISCell` / `PVGISHourly`) in a single transaction per plant.
-- **Reproducible Database Stack & Migrations**: Custom `database.Dockerfile` built on `postgres:17` + `pglayers` (PostGIS, `h3-pg`, TimescaleDB) and Alembic migrations (`0001`–`0010`) with GeoAlchemy2 and custom `H3Index` reflection.
+- **Reproducible Database Stack & Migrations**: Custom `database.Dockerfile` built on `postgres:17` + `pglayers` (PostGIS, `h3-pg`, TimescaleDB) and Alembic migrations (`0001`–`0011`) with GeoAlchemy2 and custom `H3Index` reflection.
 
 ---
 
@@ -27,8 +28,8 @@ GreekRESData/
 │   ├── env.py                         # GeoAlchemy2-aware Alembic environment
 │   └── versions/
 └── GreekRESData/
-    ├── items.py                       # RESPlant, ProtectedZone, RESPlantTransformer, Substation, SubstationTransformer & PVGISSeries items/loaders
-    ├── models.py                      # SQLAlchemy models (RESPlant, PlantType, ProtectedZone, Substation, SubstationTransformer, TransformerStatus, PVGISCell, PVGISHourly)
+    ├── items.py                       # RESPlant, ProtectedZone, RESPlantTransformer, Substation, SubstationTransformer, TransformerCurtailmentDay & PVGISSeries items/loaders
+    ├── models.py                      # SQLAlchemy models (RESPlant, PlantType, ProtectedZone, Substation, SubstationTransformer, TransformerStatus, TransformerCurtailment, PVGISCell, PVGISHourly)
     ├── pipelines.py                   # PostgreSQL/PostGIS/TimescaleDB item pipelines
     ├── settings.py                    # Scrapy & database settings
     ├── utils.py                       # Parsing, Shapely EWKT geometry & Greek name matching helpers
@@ -94,6 +95,17 @@ Per-transformer technical capacity and hosting margins belonging to a substation
 | `status` | `transformer_status` enum | Margin status indicator from DEDDIE: `RED`, `ORANGE`, or `GREEN` (`MARGIN_ICON`) |
 | `created_at`, `updated_at` | `timestamptz` | Record timestamps |
 
+### `transformer_curtailments` (`TransformerCurtailment`)
+Weak entity of `substation_transformers` and TimescaleDB hypertable partitioned by `ts` (`INTERVAL '3 months'`), composite PK `(transformer_id, ts)` with `FOREIGN KEY (transformer_id) REFERENCES substation_transformers(id) ON DELETE CASCADE`, `FOREIGN KEY (substation_id) REFERENCES substations(id) ON DELETE CASCADE`, and indexes `ix_transformer_curtailments_ts` and `ix_transformer_curtailments_substation_id`. Stores all 15-minute intervals per curtailment day (including `0.0` MW intervals) in UTC.
+
+| Column | Type | Description |
+|---|---|---|
+| `transformer_id` | `integer` | Identifying FK to `substation_transformers.id` (`ON DELETE CASCADE`) |
+| `ts` | `timestamptz` | UTC start timestamp of the 15-minute interval |
+| `substation_id` | `integer` | FK to `substations.id` (`ON DELETE CASCADE`, B-tree indexed) |
+| `curtailed_power_mw` | `real` | Total installed RES power curtailed on this transformer during the interval (MW) |
+| `curtailed_plant_count` | `integer` | Number of RES plants curtailed on this transformer during the interval |
+
 ### `pvgis_cells` (`PVGISCell`)
 Weak entity of `res_plants` (`plant_id` PK + `FOREIGN KEY (plant_id) REFERENCES res_plants(id) ON DELETE CASCADE`) storing PVGIS metadata per PV plant: `plant_id`, `h3_res7` (indexed), `latitude`, `longitude`, `elevation_m`, `radiation_db`, `meteo_db`, `slope_deg`, `azimuth_deg`, `pv_tech`, `peak_power_kw`, `system_loss_pct`, `year_min`, `year_max`, `created_at`, `updated_at`. Used by `pvgis_power` to skip already-fetched plants.
 
@@ -147,6 +159,7 @@ DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/solarpower
 
 Optional settings in `GreekRESData/settings.py`:
 - `RES_DB_BATCH_SIZE` / `PV_DB_BATCH_SIZE` — Rows per batch in `RESPlantPostgresPipeline`, `ProtectedZonePostgresPipeline`, `RESPlantTransformerPostgresPipeline`, and `SubstationTransformerPostgresPipeline` (default: `500`).
+- `CURTAILMENT_DB_BATCH_SIZE` — Rows per batch in `TransformerCurtailmentPostgresPipeline` (default: `2000`).
 
 ### 4. Run Database Migrations
 ```bash
@@ -201,7 +214,30 @@ Downloads the latest DEDDIE spreadsheet from `https://deddie.gr/el/ypiresies/ape
 | `status_code` | *(all)* | Optional `res_plants.status_code` filter (e.g. `1.3`) |
 | `limit` | *(none)* | Optional cap on number of `res_plants` rows loaded from PostgreSQL |
 
-### 5. Fetch Hourly Time-Series from PVGIS 6 (`pvgis_power`)
+### 5. Fetch DEDDIE ADMIE-Ordered Curtailments (`deddie_curtailments`)
+```bash
+# Ingest all available curtailment workbooks (2024–present)
+scrapy crawl deddie_curtailments
+
+# Ingest specific year(s) only
+scrapy crawl deddie_curtailments -a year=2025,2026
+
+# Incremental run: skip report dates already present in transformer_curtailments
+scrapy crawl deddie_curtailments -a skip_existing=true
+
+# Smoke test on 1 workbook
+scrapy crawl deddie_curtailments -a year=2026 -a limit=1
+```
+
+#### `deddie_curtailments` Spider Arguments
+
+| Argument | Default | Description |
+|---|---|---|
+| `year` | *(all)* | Optional 4-digit year or comma-separated years to ingest (e.g. `2025,2026`) |
+| `skip_existing` | `false` | Skip report dates already stored in `transformer_curtailments` |
+| `limit` | *(none)* | Optional cap on number of Excel workbooks downloaded |
+
+### 6. Fetch Hourly Time-Series from PVGIS 6 (`pvgis_power`)
 ```bash
 # Default: all un-fetched plants for 2020–2025 (normalized 1 kWp, 86% system efficiency, optimal orientation & tilt)
 scrapy crawl pvgis_power
