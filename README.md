@@ -1,17 +1,17 @@
 # GreekRESData
 
-Scrapy + PostgreSQL (PostGIS, H3, TimescaleDB) data pipeline for collecting Greek photovoltaic (PV) plant registry data and protected/exclusion zones from RAE (Regulatory Authority for Energy), cataloging HV/MV substations and transformer hosting-capacity margins from DEDDIE (HEDNO), linking plants to their connected substations and transformers, and pairing them with hourly solar irradiance and normalized PV generation time-series from the EU JRC **PVGIS 6** Web API.
+Scrapy + PostgreSQL (PostGIS, H3, TimescaleDB) data pipeline for collecting Greek renewable energy source (RES) plant registry data (photovoltaics, wind, hydro, biomass) and protected/exclusion zones from RAE (Regulatory Authority for Energy), cataloging HV/MV substations and transformer hosting-capacity margins from DEDDIE (HEDNO), linking plants to their connected substations and transformers, and pairing photovoltaic plants with hourly solar irradiance and normalized PV generation time-series from the EU JRC **PVGIS 6** Web API.
 
 ## Features
 
-- **RAE PV Plants WFS Scraper (`rae_pv_plants`)**: Paginates through RAE's `rae_status:V_SDI_R_PHOTOVOLTAICS_ALL` WFS 2.0.0 layer, cleans/normalizes fields and GeoJSON geometries into `MULTIPOLYGON` EWKT, and upserts in batches into PostGIS (preserving existing `substation_id` and `transformer_id` links via `COALESCE`).
+- **RAE RES Plants WFS Scraper (`rae_res_plants`)**: Paginates through RAE's WFS 2.0.0 layers (`rae_status:V_SDI_R_PHOTOVOLTAICS13`, `rae_status:V_SDI_R_AIOLIKA13`, `rae_status:V_SDI_R_HYDRO13`, `rae_status:V_SDI_R_BIOMAZA13`), normalizes per-layer power fields (`power` vs `power_mw`) and GeoJSON geometries (`MULTIPOLYGON` / `MULTIPOINT`) into 2D EWKT, collapses multi-part hydro features (`Y/S` powerhouse preferred over `Y/L` intake) to one row per `application_no`, and upserts in batches into `res_plants` (preserving existing `substation_id` and `transformer_id` links via `COALESCE`).
 - **RAE Protected Zones WFS Scraper (`rae_protected_zones`)**: Paginates through RAE's `rae_status:V_ZONES_APOKLEISMOU_GEO` WFS 2.0.0 layer, normalizes zone names (`onomasia`), designations (`xarakthrismos`), Kallikratis administrative divisions, and `MULTIPOLYGON` EWKT geometries, and upserts in batches into `protected_zones` via `ProtectedZonePostgresPipeline`.
 - **DEDDIE Substations & Transformers Scraper (`deddie_substations`)**: Fetches HV/MV substation locations, per-transformer technical margins (nominal power, thermal margin, short-circuit margin in MVA), and margin status (`RED` / `ORANGE` / `GREEN`) from DEDDIE's WebAPE margins API, groups records by substation so each unique `SubstationItem` is yielded before its `SubstationTransformerItem`s, and upserts them via two dedicated pipelines (`SubstationPostgresPipeline` and `SubstationTransformerPostgresPipeline`).
-- **DEDDIE Connection Registry Scraper (`deddie_registry`)**: Downloads DEDDIE's RES/CHP connection registry spreadsheet from `https://deddie.gr/el/ypiresies/ape-sithya/`, parses it with `pandas` (`openpyxl`) after dropping the title banner row, matches `PVPlant.license_reference` against `Άδεια Παραγωγής (ΑΔ ΡΑΕ)` (preferring rows with transformer/substation info that are non-cancelled and activated), and resolves `Υποσταθμός ΥΤ / ΜΤ` and `Μετασχηματιστής ΥΤ / ΜΤ` against `substations` and `substation_transformers` using Greek-aware normalization (diacritics, case, Latin/Greek homoglyphs, `Μ/Σ` variants) and unit-guarded fuzzy fallback to update `pv_plants.substation_id` and `pv_plants.transformer_id`.
-- **Automatic Spatial & H3 Indexing (`pv_plants`)**: Stored generated columns automatically compute each plant's representative point (`location`), **H3 resolution-7** cell (`h3_res7`), and that cell's centroid (`h3_centroid`) on every insert/update — no materialized views or refreshes needed.
-- **PVGIS 6 Hourly Time-Series Scraper (`pvgis_power`)**: Queries `https://photovoltaic-geographic-information-system.ec.europa.eu/api/v6/power/broadband` (2014–2025 coverage, global land + 25 km offshore) for every distinct H3 resolution-7 cell centroid in `pv_plants` (grouping plants per cell to avoid redundant API calls), with resumable crawls (`skip_existing`), status filtering, optimal orientation & tilt, single-slot AutoThrottle, exponential `Retry-After` backoff on `429`s, and clean exit after 3 retries (`rate_limited_429`).
+- **DEDDIE Connection Registry Scraper (`deddie_registry`)**: Downloads DEDDIE's RES/CHP connection registry spreadsheet from `https://deddie.gr/el/ypiresies/ape-sithya/`, parses it with `pandas` (`openpyxl`) after dropping the title banner row, matches `RESPlant.license_reference` against `Άδεια Παραγωγής (ΑΔ ΡΑΕ)` (preferring rows with transformer/substation info that are non-cancelled and activated), and resolves `Υποσταθμός ΥΤ / ΜΤ` and `Μετασχηματιστής ΥΤ / ΜΤ` against `substations` and `substation_transformers` using Greek-aware normalization (diacritics, case, Latin/Greek homoglyphs, `Μ/Σ` variants) and unit-guarded fuzzy fallback to update `res_plants.substation_id` and `res_plants.transformer_id`.
+- **Automatic Spatial & H3 Indexing (`res_plants`)**: Stored generated columns automatically compute each plant's representative point (`location`), **H3 resolution-7** cell (`h3_res7`), and that cell's centroid (`h3_centroid`) on every insert/update — no materialized views or refreshes needed.
+- **PVGIS 6 Hourly Time-Series Scraper (`pvgis_power`)**: Queries `https://photovoltaic-geographic-information-system.ec.europa.eu/api/v6/power/broadband` (2014–2025 coverage, global land + 25 km offshore) for every distinct H3 resolution-7 cell centroid of `PHOTOVOLTAIC` rows in `res_plants` (grouping plants per cell to avoid redundant API calls), with resumable crawls (`skip_existing`), status filtering, optimal orientation & tilt, single-slot AutoThrottle, exponential `Retry-After` backoff on `429`s, and clean exit after 3 retries (`rate_limited_429`).
 - **TimescaleDB Ingestion**: Persists weak-entity plant metadata in `pvgis_cells` and batch-upserts hourly time-series into the `pvgis_hourly` TimescaleDB hypertable via SQLAlchemy ORM models (`PVGISCell` / `PVGISHourly`) in a single transaction per plant.
-- **Reproducible Database Stack & Migrations**: Custom `database.Dockerfile` built on `postgres:17` + `pglayers` (PostGIS, `h3-pg`, TimescaleDB) and Alembic migrations (`0001`–`0009`) with GeoAlchemy2 and custom `H3Index` reflection.
+- **Reproducible Database Stack & Migrations**: Custom `database.Dockerfile` built on `postgres:17` + `pglayers` (PostGIS, `h3-pg`, TimescaleDB) and Alembic migrations (`0001`–`0010`) with GeoAlchemy2 and custom `H3Index` reflection.
 
 ---
 
@@ -27,8 +27,8 @@ GreekRESData/
 │   ├── env.py                         # GeoAlchemy2-aware Alembic environment
 │   └── versions/
 └── GreekRESData/
-    ├── items.py                       # PVPlant, ProtectedZone, PVPlantTransformer, Substation, SubstationTransformer & PVGISSeries items/loaders
-    ├── models.py                      # SQLAlchemy models (PVPlant, ProtectedZone, Substation, SubstationTransformer, TransformerStatus, PVGISCell, PVGISHourly)
+    ├── items.py                       # RESPlant, ProtectedZone, RESPlantTransformer, Substation, SubstationTransformer & PVGISSeries items/loaders
+    ├── models.py                      # SQLAlchemy models (RESPlant, PlantType, ProtectedZone, Substation, SubstationTransformer, TransformerStatus, PVGISCell, PVGISHourly)
     ├── pipelines.py                   # PostgreSQL/PostGIS/TimescaleDB item pipelines
     ├── settings.py                    # Scrapy & database settings
     ├── utils.py                       # Parsing, Shapely EWKT geometry & Greek name matching helpers
@@ -39,19 +39,20 @@ GreekRESData/
 
 ## Database Schema
 
-### `pv_plants` (`PVPlant`)
-Primary registry table sourced from RAE GeoServer WFS (`rae_status:V_SDI_R_PHOTOVOLTAICS_ALL`).
+### `res_plants` (`RESPlant`)
+Primary registry table sourced from RAE GeoServer WFS (`rae_status:V_SDI_R_PHOTOVOLTAICS13`, `rae_status:V_SDI_R_AIOLIKA13`, `rae_status:V_SDI_R_HYDRO13`, `rae_status:V_SDI_R_BIOMAZA13`).
 
 | Column(s) | Type / Notes |
 |---|---|
-| `id`, `rae_id`, `application_no` | Primary key + unique regulator identifiers |
+| `id`, `rae_id`, `application_no` | Surrogate primary key, per-type unique `rae_id` (`UNIQUE(plant_type, rae_id)`), and globally unique `application_no` |
+| `plant_type` | `plant_type` enum (`PHOTOVOLTAIC`, `WIND`, `HYDRO`, `BIOMASS`, `NOT NULL`, B-tree indexed) |
 | `company` | Operator / company name |
 | `status_code`, `status_description`, `license_reference` | Licensing status (indexed on `status_code`) |
 | `substation_id` | Nullable FK → `substations.id` (`ON DELETE SET NULL`, B-tree indexed) |
 | `transformer_id` | Nullable FK → `substation_transformers.id` (`ON DELETE SET NULL`, B-tree indexed) |
 | `power_mw` | Installed/licensed capacity in MW |
 | `region`, `regional_unit`, `municipality`, `municipal_unit`, `locality` | Kallikratis administrative divisions (indexed on `region`) |
-| `geom` | `geometry(MULTIPOLYGON, 4326)` with GiST index |
+| `geom` | `geometry(GEOMETRY, 4326)` (`MULTIPOLYGON` for PV/wind/biomass, `MULTIPOINT` for hydro) with GiST index |
 | `location` | Generated stored `geometry(POINT, 4326)`: `ST_PointOnSurface(ST_MakeValid(geom))` with GiST index |
 | `h3_res7` | Generated stored `h3index`: H3 resolution-7 cell of `ST_Centroid(ST_MakeValid(geom))` (B-tree indexed) |
 | `h3_centroid` | Generated stored `geometry(POINT, 4326)`: center point of `h3_res7` (`h3_cell_to_lat_lng`) with GiST index |
@@ -94,14 +95,14 @@ Per-transformer technical capacity and hosting margins belonging to a substation
 | `created_at`, `updated_at` | `timestamptz` | Record timestamps |
 
 ### `pvgis_cells` (`PVGISCell`)
-Weak entity of `pv_plants` (`plant_id` PK + `FOREIGN KEY (plant_id) REFERENCES pv_plants(id) ON DELETE CASCADE`) storing PVGIS metadata per plant: `plant_id`, `h3_res7` (indexed), `latitude`, `longitude`, `elevation_m`, `radiation_db`, `meteo_db`, `slope_deg`, `azimuth_deg`, `pv_tech`, `peak_power_kw`, `system_loss_pct`, `year_min`, `year_max`, `created_at`, `updated_at`. Used by `pvgis_power` to skip already-fetched plants.
+Weak entity of `res_plants` (`plant_id` PK + `FOREIGN KEY (plant_id) REFERENCES res_plants(id) ON DELETE CASCADE`) storing PVGIS metadata per PV plant: `plant_id`, `h3_res7` (indexed), `latitude`, `longitude`, `elevation_m`, `radiation_db`, `meteo_db`, `slope_deg`, `azimuth_deg`, `pv_tech`, `peak_power_kw`, `system_loss_pct`, `year_min`, `year_max`, `created_at`, `updated_at`. Used by `pvgis_power` to skip already-fetched plants.
 
 ### `pvgis_hourly` (`PVGISHourly`)
-Weak entity of `pv_plants` and TimescaleDB hypertable partitioned by `ts` (`INTERVAL '3 months'`), composite PK `(plant_id, ts)` with `FOREIGN KEY (plant_id) REFERENCES pv_plants(id) ON DELETE CASCADE` plus index `ix_pvgis_hourly_ts`.
+Weak entity of `res_plants` and TimescaleDB hypertable partitioned by `ts` (`INTERVAL '3 months'`), composite PK `(plant_id, ts)` with `FOREIGN KEY (plant_id) REFERENCES res_plants(id) ON DELETE CASCADE` plus index `ix_pvgis_hourly_ts`.
 
 | Column | Type | Description |
 |---|---|---|
-| `plant_id` | `integer` | Identifying FK to `pv_plants.id` (`ON DELETE CASCADE`) |
+| `plant_id` | `integer` | Identifying FK to `res_plants.id` (`ON DELETE CASCADE`) |
 | `ts` | `timestamptz` | UTC observation timestamp |
 | `h3_res7` | `h3index` | H3 resolution-7 cell index |
 | `power_w` | `real` | PV output power in W per `peak_power_kw` (`P`) |
@@ -144,24 +145,28 @@ Create a `.env` file in the project root:
 DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/solarpower
 ```
 
-Optional setting in `GreekRESData/settings.py`:
-- `PV_DB_BATCH_SIZE` — Rows per batch in `PVPlantPostgresPipeline`, `ProtectedZonePostgresPipeline`, `PVPlantTransformerPostgresPipeline`, and `SubstationTransformerPostgresPipeline` (default: `500`).
+Optional settings in `GreekRESData/settings.py`:
+- `RES_DB_BATCH_SIZE` / `PV_DB_BATCH_SIZE` — Rows per batch in `RESPlantPostgresPipeline`, `ProtectedZonePostgresPipeline`, `RESPlantTransformerPostgresPipeline`, and `SubstationTransformerPostgresPipeline` (default: `500`).
 
 ### 4. Run Database Migrations
 ```bash
 alembic upgrade head
 ```
-This installs all required PostgreSQL extensions (`postgis`, `postgis_raster`, `h3`, `h3_postgis`, `timescaledb`) and creates `substations`, `substation_transformers`, `pv_plants` (with its stored H3 columns and foreign keys `substation_id`/`transformer_id`), `protected_zones`, `pvgis_cells`, and the `pvgis_hourly` hypertable.
+This installs all required PostgreSQL extensions (`postgis`, `postgis_raster`, `h3`, `h3_postgis`, `timescaledb`) and creates `substations`, `substation_transformers`, `res_plants` (with its `plant_type` enum, stored H3 columns, and foreign keys `substation_id`/`transformer_id`), `protected_zones`, `pvgis_cells`, and the `pvgis_hourly` hypertable.
 
 ---
 
 ## Running the Spiders
 
-### 1. Fetch PV Plants from RAE GeoServer (`rae_pv_plants`)
+### 1. Fetch RES Plants from RAE GeoServer (`rae_res_plants`)
 ```bash
-scrapy crawl rae_pv_plants
+# Crawl all four RES layers (PHOTOVOLTAIC, WIND, HYDRO, BIOMASS)
+scrapy crawl rae_res_plants
+
+# Crawl a specific subset of technologies
+scrapy crawl rae_res_plants -a plant_types=wind,hydro
 ```
-Upserts plants on `rae_id` in batches; PostgreSQL automatically computes `location`, `h3_res7`, and `h3_centroid` on write.
+Upserts plants on `application_no` in batches (collapsing multi-part hydro features to one row per plant, preferring `Y/S` powerhouse geometry); PostgreSQL automatically computes `location`, `h3_res7`, and `h3_centroid` on write.
 
 ### 2. Fetch Protected Zones from RAE GeoServer (`rae_protected_zones`)
 ```bash
@@ -175,25 +180,26 @@ scrapy crawl deddie_substations
 ```
 Fetches HV/MV substations and their transformer margins from DEDDIE's WebAPE endpoint, upserting `substations` (on `name`) and `substation_transformers` (on `(substation_id, name)`). Run this before `deddie_registry` so foreign-key targets exist in PostgreSQL.
 
-### 4. Link PV Plants to DEDDIE Substations & Transformers (`deddie_registry`)
+### 4. Link RES Plants to DEDDIE Substations & Transformers (`deddie_registry`)
 ```bash
-# Match all PV plants with a license_reference against DEDDIE's spreadsheet
+# Match all RES plants with a license_reference against DEDDIE's spreadsheet
 scrapy crawl deddie_registry
 
-# Match only operational plants (status_code = 1.3)
-scrapy crawl deddie_registry -a status_code=1.3
+# Match only operational wind plants
+scrapy crawl deddie_registry -a plant_type=WIND -a status_code=1.3
 
 # Smoke test on 50 plants
 scrapy crawl deddie_registry -a limit=50
 ```
-Downloads the latest DEDDIE spreadsheet from `https://deddie.gr/el/ypiresies/ape-sithya/`, strips the title banner row in `pandas`, matches `pv_plants.license_reference` against `Άδεια Παραγωγής (ΑΔ ΡΑΕ)`, and resolves `Υποσταθμός ΥΤ / ΜΤ` and `Μετασχηματιστής ΥΤ / ΜΤ` (using Greek-normalized and unit-guarded fuzzy matching) to batch-update `pv_plants.substation_id` and `pv_plants.transformer_id`.
+Downloads the latest DEDDIE spreadsheet from `https://deddie.gr/el/ypiresies/ape-sithya/`, strips the title banner row in `pandas`, matches `res_plants.license_reference` against `Άδεια Παραγωγής (ΑΔ ΡΑΕ)`, and resolves `Υποσταθμός ΥΤ / ΜΤ` and `Μετασχηματιστής ΥΤ / ΜΤ` (using Greek-normalized and unit-guarded fuzzy matching) to batch-update `res_plants.substation_id` and `res_plants.transformer_id`.
 
 #### `deddie_registry` Spider Arguments
 
 | Argument | Default | Description |
 |---|---|---|
-| `status_code` | *(all)* | Optional `pv_plants.status_code` filter (e.g. `1.3`) |
-| `limit` | *(none)* | Optional cap on number of `pv_plants` rows loaded from PostgreSQL |
+| `plant_type` | *(all)* | Optional `res_plants.plant_type` filter (`PHOTOVOLTAIC`, `WIND`, `HYDRO`, `BIOMASS`) |
+| `status_code` | *(all)* | Optional `res_plants.status_code` filter (e.g. `1.3`) |
+| `limit` | *(none)* | Optional cap on number of `res_plants` rows loaded from PostgreSQL |
 
 ### 5. Fetch Hourly Time-Series from PVGIS 6 (`pvgis_power`)
 ```bash
@@ -223,7 +229,7 @@ scrapy crawl pvgis_power -a skip_existing=false
 | `optimisation_mode` | `Orientation & Tilt` | `Orientation & Tilt`, `Tilt`, `Orientation`, or `None` |
 | `surface_tilt` | *(none)* | Fixed tilt in degrees (when `optimisation_mode=None`) |
 | `surface_orientation` | *(none)* | Fixed azimuth in degrees, `180`=South (when `optimisation_mode=None`) |
-| `status_code` | *(all)* | Optional `pv_plants.status_code` filter (e.g. `1.3`) |
+| `status_code` | *(all)* | Optional `res_plants.status_code` filter (e.g. `1.3`) |
 | `skip_existing` | `true` | Skip plants already covering `[startyear, endyear]` in `pvgis_cells` |
 | `limit` | *(none)* | Optional cap on number of plants queued |
 
@@ -238,9 +244,10 @@ SELECT
     time_bucket('1 hour', h.ts) AS hour_utc,
     p.region,
     SUM(p.power_mw * (h.power_w / 1000.0)) AS estimated_generation_mw
-FROM pv_plants p
+FROM res_plants p
 JOIN pvgis_hourly h ON h.plant_id = p.id
-WHERE p.status_code = '1.3'
+WHERE p.plant_type = 'PHOTOVOLTAIC'
+  AND p.status_code = '1.3'
   AND h.ts >= '2025-07-01T00:00:00Z'
   AND h.ts <  '2025-07-02T00:00:00Z'
 GROUP BY 1, 2

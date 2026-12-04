@@ -71,6 +71,7 @@ DOWNLOAD_DELAY = 1
 # Database (PostGIS). Read from the environment / .env file.
 # The pipeline disables itself when DATABASE_URL is not set.
 DATABASE_URL = os.getenv("DATABASE_URL")
+RES_DB_BATCH_SIZE = 500
 PV_DB_BATCH_SIZE = 500
 
 # Enable and configure the AutoThrottle extension (disabled by default)

@@ -8,7 +8,7 @@ from scrapy.exceptions import CloseSpider
 from sqlalchemy import and_, create_engine, func, select
 
 from GreekRESData.items import PVGISSeriesLoader
-from GreekRESData.models import PVGISCell, PVPlant
+from GreekRESData.models import PVGISCell, PlantType, RESPlant
 from GreekRESData.utils import to_float, to_pvgis_datetime
 
 
@@ -25,11 +25,11 @@ class PVGISPowerSpider(scrapy.Spider):
     Fetches hourly solar radiation, weather, and normalized PV power output
     from the **PVGIS 6** ``/api/v6/power/broadband`` endpoint (2014–2025
     coverage) using the stored ``h3_res7`` and ``h3_centroid`` columns on
-    ``pv_plants``.
+    photovoltaic rows in ``res_plants``.
 
     Plants sharing the same H3 resolution-7 cell are grouped so only one HTTP
     request is issued per H3 cell, while yielding a weak-entity
-    ``PVGISSeriesItem`` per ``plant_id`` referencing ``pv_plants.id``.
+    ``PVGISSeriesItem`` per ``plant_id`` referencing ``res_plants.id``.
 
     Spider arguments (``-a key=value``):
         startyear           First year to fetch (default 2020; PVGIS 6 min is 2014)
@@ -41,18 +41,13 @@ class PVGISPowerSpider(scrapy.Spider):
         optimisation_mode   'Orientation & Tilt' (default), 'Tilt', 'Orientation', or 'None'
         surface_tilt        Fixed tilt in degrees (used when optimisation_mode='None')
         surface_orientation Fixed azimuth in degrees, 180=South (used when optimisation_mode='None')
-        status_code         Optional PVPlant.status_code filter (e.g. 1.3)
+        status_code         Optional RESPlant.status_code filter (e.g. 1.3)
         skip_existing       Skip plants already covering [startyear, endyear] (default true)
         limit               Optional max number of plants to fetch (useful for testing)
     """
 
     name = "pvgis_power"
     allowed_domains = ["photovoltaic-geographic-information-system.ec.europa.eu"]
-    custom_settings = {
-        "ITEM_PIPELINES": {
-            "GreekRESData.pipelines.PVGISPostgresPipeline": 310,
-        }
-    }
 
     BASE_URL = "https://photovoltaic-geographic-information-system.ec.europa.eu/api/v6/power/broadband"
 
@@ -60,6 +55,9 @@ class PVGISPowerSpider(scrapy.Spider):
     # sustained load. Keep concurrency at 1, back off exponentially on 429s via
     # RateLimitBackoffRetryMiddleware, and exit cleanly after 3 retries.
     custom_settings = {
+        "ITEM_PIPELINES": {
+            "GreekRESData.pipelines.PVGISPostgresPipeline": 310,
+        },
         "USER_AGENT": "GreekRESData/1.0",
         "CONCURRENT_REQUESTS": 1,
         "CONCURRENT_REQUESTS_PER_DOMAIN": 1,
@@ -116,28 +114,32 @@ class PVGISPowerSpider(scrapy.Spider):
     def _fetch_target_groups(self):
         database_url = self.settings.get("DATABASE_URL")
         if not database_url:
-            raise ValueError("DATABASE_URL setting is required to load coordinates from pv_plants")
+            raise ValueError("DATABASE_URL setting is required to load coordinates from res_plants")
 
         stmt = (
             select(
-                PVPlant.id,
-                PVPlant.h3_res7,
-                func.ST_Y(PVPlant.h3_centroid).label("lat"),
-                func.ST_X(PVPlant.h3_centroid).label("lon"),
+                RESPlant.id,
+                RESPlant.h3_res7,
+                func.ST_Y(RESPlant.h3_centroid).label("lat"),
+                func.ST_X(RESPlant.h3_centroid).label("lon"),
             )
-            .where(PVPlant.h3_res7.is_not(None), PVPlant.h3_centroid.is_not(None))
-            .order_by(PVPlant.h3_res7, PVPlant.id)
+            .where(
+                RESPlant.plant_type == PlantType.PHOTOVOLTAIC,
+                RESPlant.h3_res7.is_not(None),
+                RESPlant.h3_centroid.is_not(None),
+            )
+            .order_by(RESPlant.h3_res7, RESPlant.id)
         )
 
         if self.status_code is not None:
-            stmt = stmt.where(PVPlant.status_code == str(self.status_code))
+            stmt = stmt.where(RESPlant.status_code == str(self.status_code))
 
         if self.skip_existing:
             existing_subq = (
                 select(PVGISCell.plant_id)
                 .where(
                     and_(
-                        PVGISCell.plant_id == PVPlant.id,
+                        PVGISCell.plant_id == RESPlant.id,
                         PVGISCell.year_min <= self.startyear,
                         PVGISCell.year_max >= self.endyear,
                     )

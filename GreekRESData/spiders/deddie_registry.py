@@ -5,8 +5,8 @@ import pandas as pd
 import scrapy
 from sqlalchemy import create_engine, select
 
-from GreekRESData.items import PVPlantTransformerLoader
-from GreekRESData.models import PVPlant
+from GreekRESData.items import RESPlantTransformerLoader
+from GreekRESData.models import PlantType, RESPlant
 from GreekRESData.utils import clean_text
 
 LICENSE_CODE_RE = re.compile(r"ΑΔ-\d+")
@@ -24,15 +24,16 @@ class DEDDIERegistrySpider(scrapy.Spider):
     Downloads DEDDIE's RES/CHP connection registry spreadsheet from
     ``https://deddie.gr/el/ypiresies/ape-sithya/``, opens it with pandas
     (dropping the title banner row so the column headers shift into place),
-    matches ``PVPlant.license_reference`` values against the
-    ``Άδεια Παραγωγής (ΑΔ ΡΑΕ)`` column, and yields ``PVPlantTransformerItem``
+    matches ``RESPlant.license_reference`` values against the
+    ``Άδεια Παραγωγής (ΑΔ ΡΑΕ)`` column, and yields ``RESPlantTransformerItem``
     records containing the connected HV/MV transformer
     (``Μετασχηματιστής ΥΤ / ΜΤ``) and substation (``Υποσταθμός ΥΤ / ΜΤ``)
-    to update ``pv_plants.(substation_id, transformer_id)``.
+    to update ``res_plants.(substation_id, transformer_id)``.
 
     Spider arguments (``-a key=value``):
-        status_code     Optional PVPlant.status_code filter (e.g. 1.3)
-        limit           Optional cap on number of PVPlant rows loaded from DB
+        plant_type      Optional PlantType filter (e.g. PHOTOVOLTAIC, WIND, HYDRO, BIOMASS)
+        status_code     Optional RESPlant.status_code filter (e.g. 1.3)
+        limit           Optional cap on number of RESPlant rows loaded from DB
     """
 
     name = "deddie_registry"
@@ -48,31 +49,41 @@ class DEDDIERegistrySpider(scrapy.Spider):
 
     custom_settings = {
         "ITEM_PIPELINES": {
-            "GreekRESData.pipelines.PVPlantTransformerPostgresPipeline": 320,
+            "GreekRESData.pipelines.RESPlantTransformerPostgresPipeline": 320,
         },
         "USER_AGENT": "GreekRESData/1.0",
         "DOWNLOAD_TIMEOUT": 120,
         "DOWNLOAD_WARNSIZE": 64 * 1024 * 1024,
     }
 
-    def __init__(self, status_code=None, limit=None, *args, **kwargs):
+    def __init__(self, plant_type=None, status_code=None, limit=None, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        if plant_type is not None:
+            try:
+                self.plant_type = PlantType[str(plant_type).strip().upper()]
+            except KeyError as exc:
+                valid = ", ".join(t.value for t in PlantType)
+                raise ValueError(f"Unknown plant_type {plant_type!r}; expected one of: {valid}") from exc
+        else:
+            self.plant_type = None
         self.status_code = status_code
         self.limit = int(limit) if limit is not None else None
 
     def _fetch_target_plants(self):
-        """Load (plant_id, license_reference) pairs from pv_plants."""
+        """Load (plant_id, license_reference) pairs from res_plants."""
         database_url = self.settings.get("DATABASE_URL")
         if not database_url:
-            raise ValueError("DATABASE_URL setting is required to load license references from pv_plants")
+            raise ValueError("DATABASE_URL setting is required to load license references from res_plants")
 
         stmt = (
-            select(PVPlant.id, PVPlant.license_reference)
-            .where(PVPlant.license_reference.is_not(None))
-            .order_by(PVPlant.id)
+            select(RESPlant.id, RESPlant.license_reference)
+            .where(RESPlant.license_reference.is_not(None))
+            .order_by(RESPlant.id)
         )
+        if self.plant_type is not None:
+            stmt = stmt.where(RESPlant.plant_type == self.plant_type)
         if self.status_code is not None:
-            stmt = stmt.where(PVPlant.status_code == str(self.status_code))
+            stmt = stmt.where(RESPlant.status_code == str(self.status_code))
         if self.limit is not None:
             stmt = stmt.limit(self.limit)
 
@@ -185,7 +196,7 @@ class DEDDIERegistrySpider(scrapy.Spider):
     def parse(self, response):
         plants = self._fetch_target_plants()
         self.logger.info(
-            "Loaded %d PVPlant records with license_reference; parsing DEDDIE spreadsheet (%d bytes) from %s",
+            "Loaded %d RESPlant records with license_reference; parsing DEDDIE spreadsheet (%d bytes) from %s",
             len(plants),
             len(response.body),
             response.url,
@@ -213,7 +224,7 @@ class DEDDIERegistrySpider(scrapy.Spider):
             if transformer_name is not None:
                 with_transformer_count += 1
 
-            loader = PVPlantTransformerLoader()
+            loader = RESPlantTransformerLoader()
             loader.add_value("plant_id", plant_id)
             loader.add_value("license_reference", matched_license)
             loader.add_value("substation_name", substation_name)
@@ -221,7 +232,7 @@ class DEDDIERegistrySpider(scrapy.Spider):
             yield loader.load_item()
 
         self.logger.info(
-            "Matched %d of %d PV plants in DEDDIE registry (%d with transformer)",
+            "Matched %d of %d RES plants in DEDDIE registry (%d with transformer)",
             matched_count,
             len(plants),
             with_transformer_count,

@@ -7,3 +7,4 @@ shapely
 python-dotenv
 pandas
 openpyxl
+xlrd

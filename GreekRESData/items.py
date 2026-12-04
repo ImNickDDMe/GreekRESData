@@ -12,6 +12,7 @@ from scrapy.loader import ItemLoader
 
 from GreekRESData.utils import (
     clean_text,
+    geojson_geometry_to_ewkt,
     geojson_to_ewkt,
     point_to_ewkt,
     to_date,
@@ -28,12 +29,13 @@ def _text_field():
     return scrapy.Field(input_processor=MapCompose(clean_text), output_processor=TakeFirst())
 
 
-class PVPlantItem(scrapy.Item):
-    """A photovoltaic plant from RAE's V_SDI_R_PHOTOVOLTAICS_ALL layer. Mirrors models.PVPlant."""
+class RESPlantItem(scrapy.Item):
+    """A renewable energy plant from RAE's WFS layers. Mirrors models.RESPlant."""
 
     # Identifiers
     rae_id = scrapy.Field(input_processor=MapCompose(to_int), output_processor=TakeFirst())   # id1
     application_no = _text_field()                                                            # aa
+    plant_type = _text_field()                                                                # PHOTOVOLTAIC/WIND/HYDRO/BIOMASS
 
     # Operator
     company = _text_field()                                                                   # company
@@ -46,7 +48,7 @@ class PVPlantItem(scrapy.Item):
     transformer_id = scrapy.Field(input_processor=MapCompose(to_int), output_processor=TakeFirst())
 
     # Power
-    power_mw = scrapy.Field(input_processor=MapCompose(to_float), output_processor=TakeFirst())  # power_mw
+    power_mw = scrapy.Field(input_processor=MapCompose(to_float), output_processor=TakeFirst())  # power / power_mw
 
     # Location
     region = _text_field()                                                                    # kal_perifereia
@@ -55,16 +57,16 @@ class PVPlantItem(scrapy.Item):
     municipal_unit = _text_field()                                                            # kal_dhm_enothta
     locality = _text_field()                                                                  # thesh
 
-    # Geometry as EWKT ("SRID=4326;MULTIPOLYGON(...)")
-    geom = scrapy.Field(input_processor=MapCompose(geojson_to_ewkt), output_processor=TakeFirst())
+    # Geometry as EWKT ("SRID=4326;MULTIPOLYGON(...)" or "SRID=4326;MULTIPOINT(...)")
+    geom = scrapy.Field(input_processor=MapCompose(geojson_geometry_to_ewkt), output_processor=TakeFirst())
 
     # Key dates
     application_date = scrapy.Field(input_processor=MapCompose(to_date), output_processor=TakeFirst())    # imerominia
     license_issue_date = scrapy.Field(input_processor=MapCompose(to_date), output_processor=TakeFirst())  # imerominia_ekdosis_adeias
 
 
-class PVPlantLoader(ItemLoader):
-    default_item_class = PVPlantItem
+class RESPlantLoader(ItemLoader):
+    default_item_class = RESPlantItem
     default_output_processor = TakeFirst()
 
 
@@ -119,8 +121,8 @@ class PVGISSeriesLoader(ItemLoader):
     default_output_processor = TakeFirst()
 
 
-class PVPlantTransformerItem(scrapy.Item):
-    """DEDDIE transformer update matched to a PVPlant by license_reference."""
+class RESPlantTransformerItem(scrapy.Item):
+    """DEDDIE transformer update matched to a RESPlant by license_reference."""
 
     plant_id = scrapy.Field(input_processor=MapCompose(to_int), output_processor=TakeFirst())
     license_reference = _text_field()
@@ -128,8 +130,8 @@ class PVPlantTransformerItem(scrapy.Item):
     transformer_name = _text_field()
 
 
-class PVPlantTransformerLoader(ItemLoader):
-    default_item_class = PVPlantTransformerItem
+class RESPlantTransformerLoader(ItemLoader):
+    default_item_class = RESPlantTransformerItem
     default_output_processor = TakeFirst()
 
 class SubstationItem(scrapy.Item):

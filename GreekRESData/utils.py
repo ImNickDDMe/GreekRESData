@@ -11,7 +11,7 @@ import unicodedata
 
 from shapely import force_2d
 from shapely.errors import ShapelyError
-from shapely.geometry import MultiPolygon, Point, Polygon, shape
+from shapely.geometry import MultiPoint, MultiPolygon, Point, Polygon, shape
 
 # Values RAE/DEDDIE use as "no value" in free-text fields.
 NULL_PLACEHOLDERS = {"", "-", "--", "none", "null", "n/a"}
@@ -154,6 +154,29 @@ def geojson_to_ewkt(geometry, srid=4326):
         geom = MultiPolygon([geom])
     elif not isinstance(geom, MultiPolygon):
         return None
+    return f"SRID={srid};{geom.wkt}"
+
+
+def geojson_geometry_to_ewkt(geometry, srid=4326):
+    """
+    Convert any GeoJSON geometry (e.g. Polygon/MultiPolygon for PV/wind/biomass
+    or Point/MultiPoint for hydro) to 2D EWKT matching ``geometry(GEOMETRY, 4326)``.
+
+    Single-part ``Polygon`` and ``Point`` geometries are promoted to
+    ``MultiPolygon`` and ``MultiPoint`` for consistency with RAE WFS layers.
+    """
+    if not isinstance(geometry, dict):
+        return None
+    try:
+        geom = force_2d(shape(geometry))
+    except (ShapelyError, TypeError, ValueError, KeyError, IndexError):
+        return None
+    if geom.is_empty:
+        return None
+    if isinstance(geom, Polygon):
+        geom = MultiPolygon([geom])
+    elif isinstance(geom, Point):
+        geom = MultiPoint([geom])
     return f"SRID={srid};{geom.wkt}"
 
 

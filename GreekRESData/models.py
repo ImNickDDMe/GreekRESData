@@ -47,20 +47,36 @@ class H3Index(UserDefinedType):
 
 ischema_names["h3index"] = H3Index
 
-class PVPlant(Base):
+class PlantType(str, enum.Enum):
+    """Renewable energy source technology classification."""
+
+    PHOTOVOLTAIC = "PHOTOVOLTAIC"
+    WIND = "WIND"
+    HYDRO = "HYDRO"
+    BIOMASS = "BIOMASS"
+
+
+class RESPlant(Base):
     """
-    The main model representing the pv_plants table,
+    The main model representing the res_plants table,
     and its available database operations.
 
-    Source: RAE GeoServer WFS layer ``rae_status:V_SDI_R_PHOTOVOLTAICS_ALL``.
+    Source: RAE GeoServer WFS layers (``rae_status:V_SDI_R_PHOTOVOLTAICS13``,
+    ``rae_status:V_SDI_R_AIOLIKA13``, ``rae_status:V_SDI_R_HYDRO13``,
+    ``rae_status:V_SDI_R_BIOMAZA13``).
     """
 
-    __tablename__ = 'pv_plants'
+    __tablename__ = "res_plants"
 
     # Identifiers
     id = Column(Integer, primary_key=True, autoincrement=True)
-    rae_id = Column(Integer, nullable=False, unique=True, comment="RAE feature id (id1)")
+    rae_id = Column(Integer, nullable=False, comment="RAE feature id (id1); unique per plant_type")
     application_no = Column(String, nullable=False, unique=True, comment="RAE application/file number (aa), e.g. Γ-05252")
+    plant_type = Column(
+        Enum(PlantType, name="plant_type"),
+        nullable=False,
+        comment="Renewable energy technology (PHOTOVOLTAIC, WIND, HYDRO, BIOMASS)",
+    )
 
     # Operator
     company = Column(String, comment="Company behind the plant (company)")
@@ -94,8 +110,8 @@ class PVPlant(Base):
 
     # Spatial (WGS84)
     geom = Column(
-        Geometry(geometry_type="MULTIPOLYGON", srid=4326, spatial_index=True),
-        comment="Plant footprint"
+        Geometry(geometry_type="GEOMETRY", srid=4326, spatial_index=True),
+        comment="Plant footprint (MultiPolygon) or location (MultiPoint)"
     )
     location = Column(
         Geometry(geometry_type="POINT", srid=4326, spatial_index=True),
@@ -124,15 +140,17 @@ class PVPlant(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
     __table_args__ = (
-        Index("ix_pv_plants_status_code", "status_code"),
-        Index("ix_pv_plants_region", "region"),
-        Index("ix_pv_plants_h3_res7", "h3_res7"),
-        Index("ix_pv_plants_substation_id", "substation_id"),
-        Index("ix_pv_plants_transformer_id", "transformer_id"),
+        UniqueConstraint("plant_type", "rae_id", name="uq_res_plants_plant_type_rae_id"),
+        Index("ix_res_plants_plant_type", "plant_type"),
+        Index("ix_res_plants_status_code", "status_code"),
+        Index("ix_res_plants_region", "region"),
+        Index("ix_res_plants_h3_res7", "h3_res7"),
+        Index("ix_res_plants_substation_id", "substation_id"),
+        Index("ix_res_plants_transformer_id", "transformer_id"),
     )
 
-    substation = relationship("Substation", back_populates="pv_plants")
-    transformer = relationship("SubstationTransformer", back_populates="pv_plants")
+    substation = relationship("Substation", back_populates="res_plants")
+    transformer = relationship("SubstationTransformer", back_populates="res_plants")
     pvgis_cell = relationship("PVGISCell", back_populates="plant", uselist=False, passive_deletes=True)
     pvgis_hourly = relationship("PVGISHourly", back_populates="plant", passive_deletes=True)
 
@@ -166,7 +184,7 @@ class PVGISCell(Base):
     """
     Weak entity storing PVGIS ``seriescalc`` metadata per PV plant.
 
-    Identified by ``plant_id`` (FK to ``pv_plants.id``) and records the H3
+    Identified by ``plant_id`` (FK to ``res_plants.id``) and records the H3
     resolution-7 cell, optimal tilt/azimuth, elevation, radiation/meteo
     database, and fetched year coverage so spider runs can resume cleanly.
     """
@@ -175,9 +193,9 @@ class PVGISCell(Base):
 
     plant_id = Column(
         Integer,
-        ForeignKey("pv_plants.id", ondelete="CASCADE"),
+        ForeignKey("res_plants.id", ondelete="CASCADE"),
         primary_key=True,
-        comment="Identifying FK to pv_plants.id",
+        comment="Identifying FK to res_plants.id",
     )
     h3_res7 = Column(H3Index(), nullable=False, comment="H3 resolution 7 cell index")
     latitude = Column(Float, nullable=False, comment="Cell centroid latitude (WGS84)")
@@ -196,7 +214,7 @@ class PVGISCell(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
-    plant = relationship("PVPlant", back_populates="pvgis_cell")
+    plant = relationship("RESPlant", back_populates="pvgis_cell")
 
     __table_args__ = (
         Index("ix_pvgis_cells_h3_res7", "h3_res7"),
@@ -208,7 +226,7 @@ class PVGISHourly(Base):
     Weak entity storing hourly PVGIS ``seriescalc`` time-series as a TimescaleDB
     hypertable.
 
-    Keyed by ``(plant_id, ts)`` with ``plant_id`` referencing ``pv_plants.id``
+    Keyed by ``(plant_id, ts)`` with ``plant_id`` referencing ``res_plants.id``
     and partitioned on ``ts``. Values correspond to normalized PV power
     (W per ``peak_power_kw``) and plane-of-array irradiance/weather.
     """
@@ -217,9 +235,9 @@ class PVGISHourly(Base):
 
     plant_id = Column(
         Integer,
-        ForeignKey("pv_plants.id", ondelete="CASCADE"),
+        ForeignKey("res_plants.id", ondelete="CASCADE"),
         primary_key=True,
-        comment="Identifying FK to pv_plants.id",
+        comment="Identifying FK to res_plants.id",
     )
     ts = Column(DateTime(timezone=True), primary_key=True, comment="UTC observation timestamp")
     h3_res7 = Column(H3Index(), nullable=False, comment="H3 resolution 7 cell index")
@@ -230,7 +248,7 @@ class PVGISHourly(Base):
     wind_speed_10m_ms = Column(REAL, comment="10-m wind speed in m/s (WS10m)")
     is_reconstructed = Column(Boolean, comment="True when radiation values were reconstructed (Int=1)")
 
-    plant = relationship("PVPlant", back_populates="pvgis_hourly")
+    plant = relationship("RESPlant", back_populates="pvgis_hourly")
 
     __table_args__ = (
         Index("ix_pvgis_hourly_ts", "ts"),
@@ -258,7 +276,7 @@ class Substation(Base):
         back_populates="substation",
         cascade="all, delete-orphan",
     )
-    pv_plants = relationship("PVPlant", back_populates="substation")
+    res_plants = relationship("RESPlant", back_populates="substation")
 
 
 class TransformerStatus(str, enum.Enum):
@@ -301,7 +319,7 @@ class SubstationTransformer(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
     substation = relationship("Substation", back_populates="transformers")
-    pv_plants = relationship("PVPlant", back_populates="transformer")
+    res_plants = relationship("RESPlant", back_populates="transformer")
 
     __table_args__ = (
         UniqueConstraint("substation_id", "name", name="uq_substation_transformers_substation_id_name"),

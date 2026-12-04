@@ -13,17 +13,18 @@ from sqlalchemy.dialects.postgresql import insert
 
 from GreekRESData.items import (
     PVGISSeriesItem,
-    PVPlantItem,
     ProtectedZoneItem,
-    PVPlantTransformerItem,
+    RESPlantItem,
+    RESPlantTransformerItem,
     SubstationItem,
     SubstationTransformerItem,
 )
 from GreekRESData.models import (
     PVGISCell,
     PVGISHourly,
-    PVPlant,
+    PlantType,
     ProtectedZone,
+    RESPlant,
     Substation,
     SubstationTransformer,
     TransformerStatus,
@@ -38,27 +39,41 @@ from GreekRESData.utils import (
 logger = logging.getLogger(__name__)
 
 
-class PVPlantPostgresPipeline:
+class RESPlantPostgresPipeline:
     """
-    Upserts PVPlantItem objects into the pv_plants table (PostGIS), in batches.
+    Upserts RESPlantItem objects into the res_plants table (PostGIS), in batches.
 
-    Conflicts are resolved on ``rae_id``: existing rows are updated with the
-    latest values and their ``updated_at`` is refreshed. ``created_at`` and the
-    generated ``location`` column are left to the database.
+    Conflicts are resolved on ``application_no``: existing rows are updated with
+    the latest values and their ``updated_at`` is refreshed. ``created_at`` and
+    the generated spatial/H3 columns (``location``, ``h3_res7``, ``h3_centroid``)
+    are left to the database, and existing ``substation_id`` / ``transformer_id``
+    links are preserved when the incoming item has ``None``.
 
     Settings:
         DATABASE_URL        SQLAlchemy URL, e.g. postgresql+psycopg://user:pass@host:5432/db
-        PV_DB_BATCH_SIZE    Rows per INSERT ... ON CONFLICT statement (default 500)
+        RES_DB_BATCH_SIZE   Rows per INSERT ... ON CONFLICT statement (default 500; falls back to PV_DB_BATCH_SIZE)
     """
 
-    REQUIRED_FIELDS = ("rae_id", "application_no")
+    REQUIRED_FIELDS = ("rae_id", "application_no", "plant_type")
     PRESERVE_ON_NULL_COLUMNS = {"substation_id", "transformer_id"}
     # Columns written by the pipeline (everything except DB-managed ones).
     WRITE_COLUMNS = tuple(
         c.name
-        for c in PVPlant.__table__.columns
+        for c in RESPlant.__table__.columns
         if c.name not in {"id", "created_at", "updated_at"} and c.computed is None
     )
+
+    @staticmethod
+    def _parse_plant_type(value) -> PlantType | None:
+        if value is None:
+            return None
+        if isinstance(value, PlantType):
+            return value
+        normalized = str(value).strip().upper()
+        try:
+            return PlantType[normalized]
+        except KeyError:
+            return None
 
     def __init__(self, database_url, batch_size=500, stats=None):
         self.database_url = database_url
@@ -72,9 +87,13 @@ class PVPlantPostgresPipeline:
         database_url = crawler.settings.get("DATABASE_URL")
         if not database_url:
             raise NotConfigured("DATABASE_URL is not set")
+        batch_size = crawler.settings.getint(
+            "RES_DB_BATCH_SIZE",
+            crawler.settings.getint("PV_DB_BATCH_SIZE", 500),
+        )
         return cls(
             database_url=database_url,
-            batch_size=crawler.settings.getint("PV_DB_BATCH_SIZE", 500),
+            batch_size=batch_size,
             stats=crawler.stats,
         )
 
@@ -89,7 +108,7 @@ class PVPlantPostgresPipeline:
                 self.engine.dispose()
 
     def process_item(self, item):
-        if not isinstance(item, PVPlantItem):
+        if not isinstance(item, RESPlantItem):
             return item
 
         adapter = ItemAdapter(item)
@@ -97,12 +116,19 @@ class PVPlantPostgresPipeline:
         if missing:
             raise DropItem(f"Missing required field(s) {missing}: {adapter.asdict()!r}")
 
+        plant_type = self._parse_plant_type(adapter.get("plant_type"))
+        if plant_type is None:
+            raise DropItem(
+                f"Unrecognized plant_type {adapter.get('plant_type')!r}: {adapter.asdict()!r}"
+            )
+
         row = {column: adapter.get(column) for column in self.WRITE_COLUMNS}
+        row["plant_type"] = plant_type
         if row["geom"] is not None:
             row["geom"] = WKTElement(row["geom"], extended=True)
 
-        # Keyed on rae_id so a duplicate within one batch doesn't break ON CONFLICT.
-        self._buffer[row["rae_id"]] = row
+        # Keyed on application_no so duplicates within a batch don't break ON CONFLICT.
+        self._buffer[row["application_no"]] = row
         if len(self._buffer) >= self.batch_size:
             self._flush()
         return item
@@ -113,18 +139,18 @@ class PVPlantPostgresPipeline:
         rows = list(self._buffer.values())
         self._buffer.clear()
 
-        stmt = insert(PVPlant).values(rows)
+        stmt = insert(RESPlant).values(rows)
         stmt = stmt.on_conflict_do_update(
-            index_elements=[PVPlant.rae_id],
+            index_elements=[RESPlant.application_no],
             set_={
                 **{
                     c: (
-                        func.coalesce(stmt.excluded[c], getattr(PVPlant, c))
+                        func.coalesce(stmt.excluded[c], getattr(RESPlant, c))
                         if c in self.PRESERVE_ON_NULL_COLUMNS
                         else stmt.excluded[c]
                     )
                     for c in self.WRITE_COLUMNS
-                    if c != "rae_id"
+                    if c != "application_no"
                 },
                 "updated_at": func.now(),
             },
@@ -133,7 +159,7 @@ class PVPlantPostgresPipeline:
             connection.execute(stmt)
 
         if self.stats is not None:
-            self.stats.inc_value("pv_plants/upserted", len(rows))
+            self.stats.inc_value("res_plants/upserted", len(rows))
 
 
 class ProtectedZonePostgresPipeline:
@@ -232,7 +258,7 @@ class ProtectedZonePostgresPipeline:
 class PVGISPostgresPipeline:
     """
     Persists PVGISSeriesItem objects into the ``pvgis_cells`` and
-    ``pvgis_hourly`` weak-entity tables (FK ``plant_id -> pv_plants.id``).
+    ``pvgis_hourly`` weak-entity tables (FK ``plant_id -> res_plants.id``).
 
     Upserts plant metadata via ``PVGISCell`` and batch-upserts hourly
     time-series rows via ``PVGISHourly`` (``INSERT ... ON CONFLICT (plant_id,
@@ -346,10 +372,10 @@ class PVGISPostgresPipeline:
         return item
 
 
-class PVPlantTransformerPostgresPipeline:
+class RESPlantTransformerPostgresPipeline:
     """
-    Updates ``pv_plants.(substation_id, transformer_id)`` in batches from
-    ``PVPlantTransformerItem`` objects yielded by the ``deddie_registry`` spider.
+    Updates ``res_plants.(substation_id, transformer_id)`` in batches from
+    ``RESPlantTransformerItem`` objects yielded by the ``deddie_registry`` spider.
 
     Matches spreadsheet substation and transformer names against ``substations``
     and ``substation_transformers`` using Greek-aware normalization (stripping
@@ -386,9 +412,13 @@ class PVPlantTransformerPostgresPipeline:
         database_url = crawler.settings.get("DATABASE_URL")
         if not database_url:
             raise NotConfigured("DATABASE_URL is not set")
+        batch_size = crawler.settings.getint(
+            "RES_DB_BATCH_SIZE",
+            crawler.settings.getint("PV_DB_BATCH_SIZE", 500),
+        )
         return cls(
             database_url=database_url,
-            batch_size=crawler.settings.getint("PV_DB_BATCH_SIZE", 500),
+            batch_size=batch_size,
             stats=crawler.stats,
         )
 
@@ -403,7 +433,7 @@ class PVPlantTransformerPostgresPipeline:
                 self.engine.dispose()
 
     def process_item(self, item):
-        if not isinstance(item, PVPlantTransformerItem):
+        if not isinstance(item, RESPlantTransformerItem):
             return item
 
         adapter = ItemAdapter(item)
@@ -640,8 +670,8 @@ class PVPlantTransformerPostgresPipeline:
 
             if update_rows:
                 stmt = (
-                    update(PVPlant)
-                    .where(PVPlant.id == bindparam("b_plant_id"))
+                    update(RESPlant)
+                    .where(RESPlant.id == bindparam("b_plant_id"))
                     .values(
                         substation_id=bindparam("b_substation_id"),
                         transformer_id=bindparam("b_transformer_id"),
@@ -652,18 +682,18 @@ class PVPlantTransformerPostgresPipeline:
 
         if unmatched_tf_count:
             logger.warning(
-                "Could not match %d PV plant transformer(s) in substation_transformers (e.g. %s)",
+                "Could not match %d RES plant transformer(s) in substation_transformers (e.g. %s)",
                 unmatched_tf_count,
                 sorted(unmatched_transformers)[:10],
             )
             if self.stats is not None:
-                self.stats.inc_value("pv_plants/transformer_unmatched", unmatched_tf_count)
+                self.stats.inc_value("res_plants/transformer_unmatched", unmatched_tf_count)
 
         if unmatched_sub_count and self.stats is not None:
-            self.stats.inc_value("pv_plants/substation_unmatched", unmatched_sub_count)
+            self.stats.inc_value("res_plants/substation_unmatched", unmatched_sub_count)
 
         if self.stats is not None and update_rows:
-            self.stats.inc_value("pv_plants/transformer_updated", len(update_rows))
+            self.stats.inc_value("res_plants/transformer_updated", len(update_rows))
 
 
 class SubstationPostgresPipeline:
